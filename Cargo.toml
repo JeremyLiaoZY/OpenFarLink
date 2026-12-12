@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ksamwang/OpenFarLink"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+ofl-assist = { path = "crates/ofl-assist" }
+ofl-identity = { path = "crates/ofl-identity" }
+ofl-nat = { path = "crates/ofl-nat" }
+ofl-net = { path = "crates/ofl-net" }
+ofl-proto = { path = "crates/ofl-proto" }
+ofl-transport = { path = "crates/ofl-transport" }
+
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+# 固定版本：noq 较新，接口可能变化
+noq = { version = "=1.7.0", default-features = false, features = ["ring", "runtime-tokio", "rustls", "tracing-log"] }
+prost = "0.14"
+fastrand = "2"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tun-rs = { version = "2.8", features = ["async"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"

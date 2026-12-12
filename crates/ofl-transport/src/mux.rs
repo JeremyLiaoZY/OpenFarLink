@@ -1,0 +1,471 @@
+//! 复用套接字：多个 UDP 套接字和转发通道，对 noq 呈现为一个套接字。
+//!
+//! noq 只按 IP 选择出口，无法表达“从第几个套接字发出”或“经某节点转发”。因此给它看到的
+//! 都是虚拟 IPv6 地址，每个虚拟地址对应一条 [`Route`]，由这里翻译成真实的发送方式。
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    future::Future,
+    io::{self, IoSliceMut},
+    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::{Arc, Mutex, RwLock},
+    task::{Context, Poll, Waker, ready},
+};
+
+use bytes::Bytes;
+use noq::udp::{self, RecvMeta, UdpSocketState};
+use tokio::{io::Interest, net::UdpSocket, sync::mpsc};
+
+use ofl_proto::probe;
+
+pub type SockId = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Route {
+    Direct { sock: SockId, addr: SocketAddr },
+    Relay { id: u32 },
+}
+
+impl Route {
+    pub fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay { .. })
+    }
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct { sock, addr } => write!(f, "直连 {addr}（套接字 {sock}）"),
+            Self::Relay { id } => write!(f, "转发通道 {id}"),
+        }
+    }
+}
+
+/// 从某个套接字收到的探测包。
+#[derive(Debug)]
+pub struct ProbeIn {
+    pub sock: SockId,
+    pub from: SocketAddr,
+    pub data: Bytes,
+}
+
+struct Phys {
+    id: SockId,
+    io: UdpSocket,
+    state: UdpSocketState,
+}
+
+/// 虚拟地址数量上限。陌生来源也会占用条目，正式实现需要回收。
+const MAX_ROUTES: usize = 65_536;
+const MAX_INJECTED: usize = 4096;
+
+#[derive(Default)]
+struct RouteTable {
+    ids: HashMap<Route, u64>,
+    routes: Vec<Route>,
+}
+
+pub struct Mux {
+    socks: RwLock<Arc<Vec<Arc<Phys>>>>,
+    next_sock: Mutex<SockId>,
+    routes: Mutex<RouteTable>,
+    relays: RwLock<HashMap<u32, mpsc::Sender<Bytes>>>,
+    injected: Mutex<VecDeque<(SocketAddr, Bytes)>>,
+    recv_waker: Mutex<Option<Waker>>,
+    probes: mpsc::Sender<ProbeIn>,
+    /// 测试用：模拟链路中断。
+    blocked: RwLock<HashSet<Route>>,
+    local: SocketAddr,
+}
+
+impl fmt::Debug for Mux {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mux").field("local", &self.local).finish_non_exhaustive()
+    }
+}
+
+fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(true)?;
+    }
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    Ok(s.into())
+}
+
+impl Mux {
+    /// `addrs` 依次绑定为套接字 0、1……
+    pub fn bind(addrs: &[SocketAddr]) -> io::Result<(Arc<Self>, mpsc::Receiver<ProbeIn>)> {
+        let (probes, rx) = mpsc::channel(1024);
+        let mut mux = Self {
+            socks: Default::default(),
+            next_sock: Default::default(),
+            routes: Default::default(),
+            relays: Default::default(),
+            injected: Default::default(),
+            recv_waker: Default::default(),
+            probes,
+            blocked: Default::default(),
+            local: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+        };
+        for addr in addrs {
+            mux.add_socket(*addr)?;
+        }
+        let port = mux.socket_addr(0).map_or(0, |a| a.port());
+        // 报告为 IPv6，noq 才会接受虚拟 IPv6 地址。
+        mux.local.set_port(port);
+        Ok((Arc::new(mux), rx))
+    }
+
+    /// 可在运行中调用。新套接字立即参与收发，不影响已有连接。
+    pub fn add_socket(&self, addr: SocketAddr) -> io::Result<SockId> {
+        let sock = bind_udp(addr)?;
+        let state = UdpSocketState::new((&sock).into())?;
+        let mut next = self.next_sock.lock().unwrap();
+        let id = *next;
+        *next += 1;
+        let phys = Arc::new(Phys { id, io: UdpSocket::from_std(sock)?, state });
+        let mut socks = self.socks.write().unwrap();
+        let mut list = (**socks).clone();
+        list.push(phys);
+        *socks = Arc::new(list);
+        drop(socks);
+        self.wake();
+        Ok(id)
+    }
+
+    pub fn remove_sockets(&self, ids: &HashSet<SockId>) {
+        let mut socks = self.socks.write().unwrap();
+        let list = socks.iter().filter(|p| !ids.contains(&p.id)).cloned().collect();
+        *socks = Arc::new(list);
+    }
+
+    pub fn socket_addr(&self, id: SockId) -> Option<SocketAddr> {
+        self.phys(id)?.io.local_addr().ok()
+    }
+
+    pub fn socket_count(&self) -> usize {
+        self.socks.read().unwrap().len()
+    }
+
+    fn phys(&self, id: SockId) -> Option<Arc<Phys>> {
+        self.socks.read().unwrap().iter().find(|p| p.id == id).cloned()
+    }
+
+    fn wake(&self) {
+        if let Some(w) = self.recv_waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+
+    /// 取得某条路由的虚拟地址，供 `connect` 和 `open_path` 使用。
+    pub fn virt(&self, route: Route) -> Option<SocketAddr> {
+        let mut t = self.routes.lock().unwrap();
+        let id = match t.ids.get(&route) {
+            Some(id) => *id,
+            None if t.routes.len() >= MAX_ROUTES => return None,
+            None => {
+                let id = t.routes.len() as u64;
+                t.routes.push(route);
+                t.ids.insert(route, id);
+                id
+            }
+        };
+        let ip = Ipv6Addr::from((0xfdff_6f66_6c00_0000u128 << 64) | id as u128);
+        Some(SocketAddrV6::new(ip, 1, 0, 0).into())
+    }
+
+    pub fn route_of(&self, virt: SocketAddr) -> Option<Route> {
+        let SocketAddr::V6(v6) = virt else { return None };
+        let id = u128::from(*v6.ip()) as u64;
+        self.routes.lock().unwrap().routes.get(id as usize).copied()
+    }
+
+    pub fn add_relay(&self, id: u32, tx: mpsc::Sender<Bytes>) {
+        self.relays.write().unwrap().insert(id, tx);
+    }
+
+    pub fn remove_relay(&self, id: u32) {
+        self.relays.write().unwrap().remove(&id);
+    }
+
+    /// 把经转发收到的 QUIC 包交给 noq。
+    pub fn inject(&self, relay: u32, data: Bytes) {
+        let route = Route::Relay { id: relay };
+        if self.is_blocked(&route) {
+            return;
+        }
+        let Some(virt) = self.virt(route) else { return };
+        let mut q = self.injected.lock().unwrap();
+        if q.len() < MAX_INJECTED {
+            q.push_back((virt, data));
+        }
+        drop(q);
+        self.wake();
+    }
+
+    pub fn send_probe(&self, sock: SockId, to: SocketAddr, data: &[u8]) -> io::Result<()> {
+        if self.is_blocked(&Route::Direct { sock, addr: to }) {
+            return Ok(());
+        }
+        let phys = self.phys(sock).ok_or(io::ErrorKind::NotFound)?;
+        phys.io.try_send_to(data, to).map(|_| ())
+    }
+
+    pub fn set_blocked(&self, route: Route, blocked: bool) {
+        let mut b = self.blocked.write().unwrap();
+        if blocked {
+            b.insert(route);
+        } else {
+            b.remove(&route);
+        }
+    }
+
+    fn is_blocked(&self, route: &Route) -> bool {
+        self.blocked.read().unwrap().contains(route)
+    }
+
+    /// 从一批收到的数据中摘走探测包，并把来源换成虚拟地址。返回是否还有 QUIC 数据。
+    fn filter(&self, sock: SockId, bufs: &mut [IoSliceMut<'_>], metas: &mut [RecvMeta]) -> bool {
+        let mut any = false;
+        for (buf, meta) in bufs.iter_mut().zip(metas) {
+            let mut from = meta.addr;
+            if let SocketAddr::V6(v6) = &mut from {
+                v6.set_flowinfo(0);
+            }
+            let route = Route::Direct { sock, addr: from };
+            let blocked = self.is_blocked(&route);
+            meta.len = extract_probes(buf, meta.len, meta.stride, |p| {
+                if !blocked {
+                    // 队列满时丢弃，探测包会重发
+                    let _ = self.probes.try_send(ProbeIn { sock, from, data: Bytes::copy_from_slice(p) });
+                }
+            });
+            meta.dst_ip = None;
+            match self.virt(route) {
+                Some(virt) if !blocked && meta.len > 0 => {
+                    meta.addr = virt;
+                    any = true;
+                }
+                _ => meta.len = 0,
+            }
+        }
+        any
+    }
+}
+
+/// 一个缓冲区可能含多个合并接收（GRO）的包，探测包也可能混在其中。
+/// 摘出探测包，把其余的包前移，返回剩余长度。
+fn extract_probes(buf: &mut [u8], len: usize, stride: usize, mut on_probe: impl FnMut(&[u8])) -> usize {
+    let stride = stride.max(1);
+    let (mut read, mut write) = (0, 0);
+    while read < len {
+        let n = stride.min(len - read);
+        if probe::is_probe(buf[read]) {
+            on_probe(&buf[read..read + n]);
+        } else {
+            if read != write {
+                buf.copy_within(read..read + n, write);
+            }
+            write += n;
+        }
+        read += n;
+    }
+    write
+}
+
+/// 交给 noq 的套接字对象。
+#[derive(Debug)]
+pub struct MuxSocket {
+    mux: Arc<Mux>,
+    next: usize,
+}
+
+impl MuxSocket {
+    pub fn new(mux: Arc<Mux>) -> Self {
+        Self { mux, next: 0 }
+    }
+}
+
+impl noq::AsyncUdpSocket for MuxSocket {
+    fn create_sender(&self) -> Pin<Box<dyn noq::UdpSender>> {
+        Box::pin(MuxSender { mux: self.mux.clone(), writable: None })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // 先登记唤醒再检查队列，避免遗漏刚注入的数据
+        *self.mux.recv_waker.lock().unwrap() = Some(cx.waker().clone());
+        {
+            let mut q = self.mux.injected.lock().unwrap();
+            let mut n = 0;
+            while n < bufs.len().min(meta.len()) {
+                let Some((virt, data)) = q.pop_front() else { break };
+                if data.len() > bufs[n].len() {
+                    continue;
+                }
+                bufs[n][..data.len()].copy_from_slice(&data);
+                meta[n] = RecvMeta::default();
+                (meta[n].addr, meta[n].len, meta[n].stride) = (virt, data.len(), data.len());
+                n += 1;
+            }
+            if n > 0 {
+                return Poll::Ready(Ok(n));
+            }
+        }
+        let socks = self.mux.socks.read().unwrap().clone();
+        // 限制单次循环，防止大量探测包独占执行器
+        let mut budget = 64;
+        for i in 0..socks.len() {
+            let idx = (self.next + i) % socks.len();
+            let phys = &socks[idx];
+            while let Poll::Ready(Ok(())) = phys.io.poll_recv_ready(cx) {
+                if budget == 0 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                budget -= 1;
+                match phys.io.try_io(Interest::READABLE, || phys.state.recv((&phys.io).into(), bufs, meta)) {
+                    Ok(n) => {
+                        if self.mux.filter(phys.id, &mut bufs[..n], &mut meta[..n]) {
+                            self.next = idx + 1;
+                            return Poll::Ready(Ok(n));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    // 例如 Windows 上对端端口不可达，不应影响其他路径
+                    Err(e) => tracing::debug!("套接字 {} 接收错误：{e}", phys.id),
+                }
+            }
+        }
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.mux.local)
+    }
+
+    fn max_receive_segments(&self) -> NonZeroUsize {
+        let socks = self.mux.socks.read().unwrap();
+        socks.iter().map(|p| p.state.gro_segments()).max().unwrap_or(NonZeroUsize::MIN)
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.mux.socks.read().unwrap().iter().any(|p| p.state.may_fragment())
+    }
+}
+
+type WritableFut = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>;
+
+struct MuxSender {
+    mux: Arc<Mux>,
+    writable: Option<(SockId, WritableFut)>,
+}
+
+impl fmt::Debug for MuxSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MuxSender")
+    }
+}
+
+impl noq::UdpSender for MuxSender {
+    /// 除“暂不可写”外的错误一律当作丢包，由 QUIC 处理，不能让一条坏路径关闭整个端点。
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        t: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(route) = self.mux.route_of(t.destination) else {
+            return Poll::Ready(Ok(()));
+        };
+        if self.mux.is_blocked(&route) {
+            return Poll::Ready(Ok(()));
+        }
+        match route {
+            Route::Relay { id } => {
+                if let Some(tx) = self.mux.relays.read().unwrap().get(&id) {
+                    for seg in t.contents.chunks(t.segment_size.unwrap_or(t.contents.len()).max(1)) {
+                        let _ = tx.try_send(Bytes::copy_from_slice(seg));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            Route::Direct { sock, addr } => {
+                let Some(phys) = self.mux.phys(sock) else { return Poll::Ready(Ok(())) };
+                let out = udp::Transmit {
+                    destination: addr,
+                    ecn: t.ecn,
+                    contents: t.contents,
+                    segment_size: t.segment_size,
+                    src_ip: None,
+                };
+                loop {
+                    match phys.io.try_io(Interest::WRITABLE, || phys.state.try_send((&phys.io).into(), &out))
+                    {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => {
+                            tracing::trace!("发送到 {addr} 失败：{e}");
+                            return Poll::Ready(Ok(()));
+                        }
+                        Ok(()) => return Poll::Ready(Ok(())),
+                    }
+                    if self.writable.as_ref().is_none_or(|w| w.0 != sock) {
+                        let phys = phys.clone();
+                        self.writable = Some((sock, Box::pin(async move { phys.io.writable().await })));
+                    }
+                    let res = ready!(self.writable.as_mut().unwrap().1.as_mut().poll(cx));
+                    self.writable = None;
+                    if res.is_err() {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        let socks = self.mux.socks.read().unwrap();
+        socks.first().map_or(NonZeroUsize::MIN, |p| p.state.max_gso_segments())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_are_removed_from_coalesced_buffers() {
+        // 5 个包合并接收：QUIC、探测、QUIC、探测、较短的 QUIC
+        let mut buf = vec![];
+        for (first, n) in [(0xc0, 4), (0x03, 4), (0x41, 4), (0x04, 4), (0x42, 2)] {
+            buf.push(first);
+            buf.resize(buf.len() + n - 1, first);
+        }
+        let total = buf.len();
+        let mut probes = vec![];
+        let left = extract_probes(&mut buf, total, 4, |p| probes.push(p.to_vec()));
+        assert_eq!(probes, vec![vec![0x03; 4], vec![0x04; 4]]);
+        assert_eq!(&buf[..left], [[0xc0; 4].as_slice(), &[0x41; 4], &[0x42; 2]].concat());
+    }
+
+    #[tokio::test]
+    async fn virtual_addresses_are_stable() {
+        let (mux, _rx) = Mux::bind(&["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let a = Route::Direct { sock: 0, addr: "1.1.1.1:1".parse().unwrap() };
+        let b = Route::Direct { sock: 1, addr: "1.1.1.1:1".parse().unwrap() };
+        let c = Route::Relay { id: 7 };
+        for r in [a, b, c, a] {
+            assert_eq!(mux.route_of(mux.virt(r).unwrap()), Some(r));
+        }
+        assert_ne!(mux.virt(a), mux.virt(b));
+    }
+}

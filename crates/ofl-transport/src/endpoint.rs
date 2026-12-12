@@ -1,0 +1,117 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::{Context, anyhow};
+use noq::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, PathId, ServerConfig, TokioRuntime, TransportConfig,
+    crypto::rustls::HandshakeData,
+};
+use ofl_identity::{PublicKey, SecretKey};
+use rustls::pki_types::CertificateDer;
+use tokio::sync::mpsc;
+
+use crate::{Mux, ProbeIn, Route, mux::MuxSocket, tls};
+
+const MAX_PATHS: u32 = 8;
+/// 路径静默多久后视为失效。越短切换越快，但弱网下误判越多。
+const PATH_IDLE: Duration = Duration::from_secs(5);
+const PATH_KEEP_ALIVE: Duration = Duration::from_millis(1500);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// 发送队列保持较短，让内层 TCP 尽早感知拥塞（设计文档 7.4）。
+const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
+
+/// 本机唯一的 QUIC 端点。所有连接共用同一组 UDP 端口。
+#[derive(Debug, Clone)]
+pub struct Transport {
+    pub mux: Arc<Mux>,
+    endpoint: Endpoint,
+    key: SecretKey,
+    config: Arc<TransportConfig>,
+}
+
+fn transport_config() -> TransportConfig {
+    let mut t = TransportConfig::default();
+    t.max_concurrent_multipath_paths(MAX_PATHS)
+        .default_path_max_idle_timeout(Some(PATH_IDLE))
+        .default_path_keep_alive_interval(Some(PATH_KEEP_ALIVE))
+        .max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("时长有效")))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
+        .datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    t
+}
+
+impl Transport {
+    /// `accept` 为空时不接受传入连接。
+    pub fn bind(
+        key: SecretKey,
+        addrs: &[SocketAddr],
+        accept: &[&[u8]],
+    ) -> anyhow::Result<(Self, mpsc::Receiver<ProbeIn>)> {
+        let (mux, probes) = Mux::bind(addrs).context("绑定 UDP 端口失败")?;
+        let config = Arc::new(transport_config());
+        let mut endpoint_config = EndpointConfig::default();
+        // 否则 QUIC 包首字节的 fixed bit 会被随机化，无法与探测包区分（设计文档 3.3）
+        endpoint_config.grease_quic_bit(false);
+        let server = match accept {
+            [] => None,
+            _ => {
+                let mut s = ServerConfig::with_crypto(Arc::new(tls::server(&key, accept)?));
+                s.transport_config(config.clone());
+                Some(s)
+            }
+        };
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            server,
+            Box::new(MuxSocket::new(mux.clone())),
+            Arc::new(TokioRuntime),
+        )?;
+        Ok((Self { mux, endpoint, key, config }, probes))
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.key.public()
+    }
+
+    /// 经指定路由连接，并确认对方持有 `expected` 密钥。
+    pub async fn connect(
+        &self,
+        route: Route,
+        expected: PublicKey,
+        alpn: &[u8],
+    ) -> anyhow::Result<Connection> {
+        let virt = self.mux.virt(route).ok_or_else(|| anyhow!("地址表已满"))?;
+        let mut cfg = ClientConfig::new(Arc::new(tls::client(&self.key, expected, alpn)?));
+        cfg.transport_config(self.config.clone());
+        let connecting = self.endpoint.connect_with(cfg, virt, "openfarlink")?;
+        Ok(tokio::time::timeout(CONNECT_TIMEOUT, connecting).await.context("QUIC 握手超时")??)
+    }
+
+    /// 等待下一个传入连接的握手。端点关闭后返回 `None`。
+    pub async fn accept(&self) -> Option<impl Future<Output = anyhow::Result<Connection>> + Send + use<>> {
+        let incoming = self.endpoint.accept().await?;
+        Some(async move {
+            Ok(tokio::time::timeout(CONNECT_TIMEOUT, incoming).await.context("QUIC 握手超时")??)
+        })
+    }
+
+    /// 通知所有对端后关闭。
+    pub async fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+    }
+}
+
+/// 对方在 TLS 握手中证明持有的公钥。
+pub fn peer_key(conn: &Connection) -> Option<PublicKey> {
+    let certs = conn.peer_identity()?.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    PublicKey::from_spki(certs.first()?)
+}
+
+pub fn alpn(conn: &Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?.downcast::<HandshakeData>().ok()?.protocol
+}
+
+/// 连接建立时使用的路由。
+pub fn remote_route(mux: &Mux, conn: &Connection) -> Option<Route> {
+    mux.route_of(conn.path(PathId::ZERO)?.remote_address().ok()?)
+}

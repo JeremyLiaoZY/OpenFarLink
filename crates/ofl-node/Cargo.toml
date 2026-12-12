@@ -1,0 +1,33 @@
+[package]
+name = "ofl-node"
+description = "OpenFarLink 节点程序"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+noq.workspace = true
+ofl-assist.workspace = true
+ofl-identity.workspace = true
+ofl-nat.workspace = true
+ofl-net.workspace = true
+ofl-proto.workspace = true
+ofl-transport.workspace = true
+prost.workspace = true
+ring.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "ofld"
+path = "src/main.rs"

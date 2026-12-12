@@ -1,5 +1,6 @@
 # Rust
 /target/
+/dist/
 **/*.rs.bk
 
 # 密钥与本地配置，禁止提交

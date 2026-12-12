@@ -1,0 +1,16 @@
+//! 传输层：复用套接字、QUIC 端点、路径管理与转发通道（设计文档第 3、6、7 节）。
+
+mod endpoint;
+mod frag;
+mod framed;
+mod mux;
+mod paths;
+mod relay;
+mod tls;
+
+pub use endpoint::{Transport, alpn, peer_key, remote_route};
+pub use frag::{Reassembler, split};
+pub use framed::{recv_message, send_message};
+pub use mux::{Mux, ProbeIn, Route, SockId};
+pub use paths::Paths;
+pub use relay::{MAX_RELAYED, RelayPort};

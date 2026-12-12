@@ -1,0 +1,23 @@
+[package]
+name = "ofl-assist"
+description = "OpenFarLink 为其他设备提供的协调、地址探测与转发"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+noq.workspace = true
+ofl-identity.workspace = true
+ofl-proto.workspace = true
+ofl-transport.workspace = true
+ring.workspace = true
+tokio.workspace = true
+tracing.workspace = true

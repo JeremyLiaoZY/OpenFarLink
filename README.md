@@ -2,9 +2,9 @@
 
 把分布在各地的个人设备连成一个虚拟局域网。节点对等，没有账号，也没有必须依赖的中心服务器。
 
-> **当前状态：设计阶段，尚无可用程序。** 下文描述的是设计目标，还没有实现或经过实测。
+> **当前状态：早期开发，不可用于生产。** 直连、转发和虚拟网卡已在模拟网络中跑通，并在一组真实网络中完成了直连测试。身份管理、邀请和协调内容加密还没有实现。
 
-*OpenFarLink is a peer-to-peer virtual LAN for personal devices, written in Rust and built on QUIC. It is in the design stage and has no usable release yet. Documentation is currently in Chinese.*
+*OpenFarLink is a peer-to-peer virtual LAN for personal devices, written in Rust and built on QUIC. It is in early development and has no usable release yet. Documentation is currently in Chinese.*
 
 ## 设计目标
 
@@ -19,6 +19,17 @@
 ## 文档
 
 - [设计文档](docs/DESIGN.md)：架构、打洞、身份与成员管理、安全、里程碑
+- [测试指南](docs/TESTING.md)：自动测试、NAT 模拟、真实网络测试
+
+## 构建
+
+需要 Rust 1.89 以上和 C 编译器。
+
+```text
+cargo build --release -p ofl-node
+```
+
+生成的节点程序为 `target/release/ofld`，用法见 `ofld run --help`。
 
 ## 路线图
 
