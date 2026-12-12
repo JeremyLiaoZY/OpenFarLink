@@ -1,0 +1,19 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# 密钥与本地配置，禁止提交
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 本地工具设置
+.claude/settings.local.json
