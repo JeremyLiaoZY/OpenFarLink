@@ -1,0 +1,16 @@
+[package]
+name = "ofl-nat"
+description = "OpenFarLink NAT 判断与打洞状态机"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ofl-proto.workspace = true
+fastrand.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "ofl-proto"
+description = "OpenFarLink 节点协议与探测协议的定义、编解码"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost.workspace = true
+ring.workspace = true
+thiserror.workspace = true

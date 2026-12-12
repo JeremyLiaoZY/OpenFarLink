@@ -1,0 +1,19 @@
+[package]
+name = "ofl-net"
+description = "OpenFarLink 虚拟网卡的平台适配"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tun-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# 内嵌 Wintun，发布前需确认再分发条款
+tun-rs = { workspace = true, features = ["wintun-embed"] }

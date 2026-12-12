@@ -1,0 +1,25 @@
+[package]
+name = "ofl-transport"
+description = "OpenFarLink UDP 套接字复用、QUIC 封装与转发通道"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+noq.workspace = true
+ofl-identity.workspace = true
+ofl-proto.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+prost.workspace = true
+tokio-stream.workspace = true
