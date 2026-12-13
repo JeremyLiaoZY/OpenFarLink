@@ -353,7 +353,7 @@ impl Session {
                 let have = {
                     let mut s = self.state.lock().unwrap();
                     let c = &mut s.channels[m.network as usize];
-                    c.have.extend(m.ids.chunks_exact(32).map(|b| RecordId(b.try_into().expect("长度固定"))));
+                    c.have.extend(m.ids.as_chunks::<32>().0.iter().map(|b| RecordId(*b)));
                     if c.have.len() > ofl_identity::record::MAX_RECORDS {
                         bail!("记录编号过多");
                     }
