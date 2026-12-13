@@ -33,7 +33,7 @@ cargo build --release -p ofl-daemon -p ofl-cli
 
 ## 使用
 
-以下命令需要管理员权限。先在每台设备上安装服务：
+先在每台设备上以管理员身份安装服务。之后登录的用户不需要管理员权限也能使用大多数命令，查看恢复短语、修改本机设置等操作除外（Linux 上需把用户加入 `openfarlink` 组）：
 
 ```text
 ofld install

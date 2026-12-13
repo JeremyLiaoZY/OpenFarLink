@@ -343,7 +343,9 @@ fn connect(socket: &Path) -> io::Result<std::fs::File> {
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     for _ in 0..50 {
         let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION);
+        // 只申请读写数据的权限。GENERIC_WRITE 含有创建管道实例的权限，普通用户没有
+        const ACCESS: u32 = 0x0001 | 0x0002 | 0x0080 | 0x0100 | 0x0010_0000;
+        options.access_mode(ACCESS).security_qos_flags(SECURITY_IDENTIFICATION);
         match options.open(socket) {
             Err(e) if e.raw_os_error() == Some(PIPE_BUSY) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));

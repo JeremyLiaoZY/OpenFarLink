@@ -42,6 +42,8 @@ pub struct Listener {
     listener: tokio::net::UnixListener,
     #[cfg(windows)]
     first: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(windows)]
+    security: crate::caller::PipeSecurity,
     path: PathBuf,
 }
 
@@ -59,8 +61,19 @@ impl Listener {
         let _ = fs::remove_file(path);
         let listener = tokio::net::UnixListener::bind(path)
             .with_context(|| format!("无法创建管理接口 {}", path.display()))?;
-        // 只有运行服务的用户（通常为 root）能够管理网络
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // 默认只有运行服务的用户（通常为 root）能够连接。存在 openfarlink 组时，组内用户也能连接，
+        // 但不能执行需要管理员的操作
+        match crate::caller::group_id(crate::caller::GROUP) {
+            Some(gid) => {
+                if let Some(dir) = path.parent() {
+                    std::os::unix::fs::chown(dir, None, Some(gid))?;
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o750))?;
+                }
+                std::os::unix::fs::chown(path, None, Some(gid))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+            }
+            None => fs::set_permissions(path, fs::Permissions::from_mode(0o600))?,
+        }
         Ok(Self { listener, path: path.into() })
     }
 
@@ -70,9 +83,13 @@ impl Listener {
             let permit = limit.clone().acquire_owned().await?;
             match self.listener.accept().await {
                 Ok((stream, _)) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let owner = std::fs::metadata(&self.path).map(|m| m.uid()).ok();
+                    let uid = stream.peer_cred().ok().map(|c| c.uid());
+                    let admin = uid.is_some_and(|u| u == 0 || Some(u) == owner);
                     let server = server.clone();
                     tokio::spawn(async move {
-                        server.handle(stream).await;
+                        server.handle(stream, admin).await;
                         drop(permit);
                     });
                 }
@@ -94,14 +111,24 @@ impl Drop for Listener {
 
 #[cfg(windows)]
 impl Listener {
-    /// 命名管道的默认权限只允许管理员、系统和创建者写入，且拒绝远程访问。
+    /// 系统、管理员和交互登录的用户可以连接，拒绝远程访问。
     pub fn bind(path: &Path) -> anyhow::Result<Self> {
-        let first = tokio::net::windows::named_pipe::ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(path)
+        let security = crate::caller::PipeSecurity::new()?;
+        let first = Self::create(path, &security, true)
             .with_context(|| format!("无法创建管理接口 {}，可能已有后台服务在运行", path.display()))?;
-        Ok(Self { first, path: path.into() })
+        Ok(Self { first, security, path: path.into() })
+    }
+
+    #[allow(unsafe_code)]
+    fn create(
+        path: &Path,
+        security: &crate::caller::PipeSecurity,
+        first: bool,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+        options.first_pipe_instance(first).reject_remote_clients(true);
+        // SAFETY: 安全属性在 `security` 存活期间有效，调用后不再使用
+        unsafe { options.create_with_security_attributes_raw(path, security.as_ptr()) }
     }
 
     pub async fn serve(self, server: Arc<Server>) -> anyhow::Result<()> {
@@ -110,14 +137,13 @@ impl Listener {
         loop {
             let permit = limit.clone().acquire_owned().await?;
             let connected = pipe.connect().await;
-            let next = tokio::net::windows::named_pipe::ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.path)?;
+            let next = Self::create(&self.path, &self.security, false)?;
             let stream = std::mem::replace(&mut pipe, next);
             if connected.is_ok() {
+                let admin = crate::caller::client_is_admin(&stream);
                 let server = server.clone();
                 tokio::spawn(async move {
-                    server.handle(stream).await;
+                    server.handle(stream, admin).await;
                     drop(permit);
                 });
             }
@@ -242,12 +268,15 @@ fn find<'a>(
 }
 
 impl Server {
-    async fn handle(&self, stream: impl AsyncRead + AsyncWrite + Unpin) {
+    async fn handle(&self, stream: impl AsyncRead + AsyncWrite + Unpin, admin: bool) {
         let (rx, mut tx) = tokio::io::split(stream);
         let exchange = async {
             let mut line = String::new();
             BufReader::new(rx.take(MAX_LINE as u64)).read_line(&mut line).await?;
             let response = match serde_json::from_str(&line) {
+                Ok(request) if !admin && crate::caller::requires_admin(&request) => Response::Error {
+                    message: "此操作需要管理员权限，请以管理员身份运行".into(),
+                },
                 Ok(request) => {
                     self.execute(request).unwrap_or_else(|e| Response::Error { message: format!("{e:#}") })
                 }
