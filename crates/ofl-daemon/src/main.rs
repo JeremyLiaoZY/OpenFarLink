@@ -36,7 +36,7 @@ enum Command {
         /// 只作为公共节点运行，不加入网络，也不创建虚拟网卡
         #[arg(long)]
         public_only: bool,
-        /// 固定的 UDP 端口，公网节点应指定
+        /// 固定的 UDP 端口。公共节点省略时使用 27272
         #[arg(long)]
         port: Option<u16>,
     },
@@ -63,7 +63,7 @@ pub struct RunArgs {
     /// 本地管理接口的位置
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// 固定的 UDP 端口，保存到设置中。省略时使用上次的端口，首次运行则随机选取
+    /// 固定的 UDP 端口，保存到设置中。省略时使用上次的端口；首次运行时公共节点使用 27272，其他设备随机选取
     #[arg(long)]
     port: Option<u16>,
     /// 监听的 IPv4 地址
@@ -155,6 +155,9 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     result
 }
 
+/// 公共节点默认使用的 UDP 和 TCP 端口，与种子节点相同。
+const PUBLIC_PORT: u16 = 27272;
+
 async fn start_node(
     args: &RunArgs,
     store: Store,
@@ -168,6 +171,8 @@ async fn start_node(
         (settings.assist_strangers, settings.assist_notified) = (true, true);
     }
     let fixed = args.port.filter(|p| *p != 0);
+    // 公共节点使用约定的端口，便于他人配置防火墙（设计文档 6.2）
+    let fixed = fixed.or((args.public_only && settings.port == 0).then_some(PUBLIC_PORT));
     settings.port = fixed.unwrap_or(settings.port);
     let (device, key) = (store.key("device.key")?, store.key("node.key")?);
     let mut result = None;

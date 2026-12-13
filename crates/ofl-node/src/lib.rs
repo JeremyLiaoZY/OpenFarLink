@@ -797,34 +797,30 @@ async fn dispatch_probes(inner: Arc<Inner>, mut probes: mpsc::Receiver<ProbeIn>)
 /// 同时连接的 TCP 通道上限。
 const MAX_TCP_LINKS: usize = 1024;
 
-/// 在与 UDP 相同的端口和设置的端口上监听 TCP（设计文档 6.8）。失败不影响启动。
+/// 在与 UDP 相同的端口上监听 TCP（设计文档 6.8）。失败不影响启动。
 async fn tcp_listeners(config: &Config, port: u16) -> Vec<tokio::net::TcpListener> {
-    let mut ports = vec![port];
-    ports.extend(Some(config.settings.tcp_port).filter(|p| *p != 0 && *p != port));
     let mut ips = vec![config.listen.ip()];
     if config.ipv6 && config.listen.ip().is_unspecified() {
         ips.push(Ipv6Addr::UNSPECIFIED.into());
     }
     let mut out = Vec::new();
-    for port in ports {
-        for ip in &ips {
-            let addr = SocketAddr::new(*ip, port);
-            let socket = match addr {
-                SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
-                SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
-            };
-            let bound = socket.and_then(|s| {
-                if addr.is_ipv6() {
-                    // 与 IPv4 分开监听
-                    socket2::SockRef::from(&s).set_only_v6(true)?;
-                }
-                s.bind(addr)?;
-                s.listen(128)
-            });
-            match bound {
-                Ok(l) => out.push(l),
-                Err(e) => tracing::info!("未能监听 TCP {addr}，封锁 UDP 的设备无法经此连接：{e}"),
+    for ip in &ips {
+        let addr = SocketAddr::new(*ip, port);
+        let socket = match addr {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        };
+        let bound = socket.and_then(|s| {
+            if addr.is_ipv6() {
+                // 与 IPv4 分开监听
+                socket2::SockRef::from(&s).set_only_v6(true)?;
             }
+            s.bind(addr)?;
+            s.listen(128)
+        });
+        match bound {
+            Ok(l) => out.push(l),
+            Err(e) => tracing::info!("未能监听 TCP {addr}，封锁 UDP 的设备无法经此连接：{e}"),
         }
     }
     out

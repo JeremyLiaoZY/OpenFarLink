@@ -280,15 +280,6 @@ fn explain(reason: &str) -> String {
     }
 }
 
-/// UDP 不通时依次尝试的 TCP 端口：与 UDP 相同的端口和 443（设计文档 6.8）。
-fn tcp_targets(addr: SocketAddr) -> Vec<SocketAddr> {
-    let mut out = vec![addr];
-    if addr.port() != 443 {
-        out.push(SocketAddr::new(addr.ip(), 443));
-    }
-    out
-}
-
 /// 依次尝试每个地址，先 UDP 后 TCP。每次使用全新的临时密钥，节点无法据此跟踪本机（设计文档 6.1）。
 async fn connect(
     inner: &Inner,
@@ -300,7 +291,8 @@ async fn connect(
         Ok(conn) => return Ok((conn, None)),
         Err(e) => e,
     };
-    for addr in failed.into_iter().flat_map(tcp_targets) {
+    // UDP 不通时改用 TCP 连接相同的端口（设计文档 6.8）
+    for addr in failed {
         let Ok(link) = ofl_transport::connect_stream(&inner.transport.mux, addr).await else { continue };
         match inner.transport.connect(&SecretKey::generate(), link.route, id, ALPN_NODE).await {
             Ok(conn) => {

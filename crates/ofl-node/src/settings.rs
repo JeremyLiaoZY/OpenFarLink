@@ -58,9 +58,6 @@ pub struct Settings {
     pub lan_discovery: bool,
     /// 为其他成员转发到管理员批准的本机网段（设计文档 8.5）。
     pub subnet_routing: bool,
-    /// 除与 UDP 相同的端口外，另外监听的 TCP 端口，供封锁 UDP 的设备连接，例如 443。
-    /// 0 表示不另外监听。
-    pub tcp_port: u16,
 }
 
 /// 程序预置的种子节点，由项目方运行（设计文档 6.2）。
@@ -96,7 +93,6 @@ impl Default for Settings {
             port_mapping: true,
             lan_discovery: true,
             subnet_routing: false,
-            tcp_port: 0,
         }
     }
 }
