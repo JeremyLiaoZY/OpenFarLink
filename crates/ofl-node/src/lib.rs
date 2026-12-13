@@ -2,6 +2,7 @@
 
 pub mod acl;
 mod announce;
+mod broadcast;
 mod coordinate;
 mod environment;
 mod helper;
@@ -178,6 +179,7 @@ pub(crate) struct Inner {
     /// 因其他碰撞正在进行而被跳过的设备，名额空出后重试。
     postponed: Mutex<HashSet<PublicKey>>,
     firewall: acl::Firewall,
+    broadcasts: broadcast::Limiter,
     local_password: String,
     packets: mpsc::Sender<Incoming>,
     tasks: Mutex<JoinSet<()>>,
@@ -301,6 +303,12 @@ impl Inner {
         let me = self.networks.me();
         let routing = self.settings.borrow().subnet_routing;
         let src_ok = owner(&view, &routes, p.src) == Some(*from);
+        if broadcast::is_group(&view, p.dst) {
+            return src_ok
+                && routes.get(&p.src) == Some(from)
+                && broadcast::eligible(&view, &p)
+                && self.firewall.inbound(network, &view, from, &me, &p);
+        }
         let dst_ok = match routes.get(&p.dst) {
             Some(d) => *d == me,
             None => routing && owner(&view, &routes, p.dst) == Some(me),
@@ -439,6 +447,7 @@ impl Node {
             collision: Arc::new(Semaphore::new(1)),
             postponed: Mutex::default(),
             firewall: acl::Firewall::default(),
+            broadcasts: broadcast::Limiter::default(),
             local_password,
             packets,
             tasks: Mutex::default(),
@@ -560,6 +569,9 @@ impl Node {
         let (_, to) = ofl_net::addresses(packet).context("不是 IP 包")?;
         let (view, routes) =
             self.inner.networks.with(network, |n| (n.view.clone(), n.routes.clone())).context("未知网络")?;
+        if broadcast::is_group(&view, to) {
+            return self.send_group(network, &view, &routes, packet);
+        }
         let device = owner(&view, &routes, to).ok_or_else(|| anyhow!("没有设备使用 {to}"))?;
         if view.policy.default_deny
             && let Some(p) = acl::Packet::parse(packet)
@@ -568,6 +580,29 @@ impl Node {
         }
         let peer = self.inner.existing_peer(&device).and_then(|p| p.live_link());
         peer.ok_or_else(|| anyhow!("未连接"))?.send_packet(network, packet)
+    }
+
+    /// 复制给同一网络中所有已连接的成员。不符合策略的报文直接丢弃。
+    fn send_group(
+        &self,
+        network: &PublicKey,
+        view: &View,
+        routes: &HashMap<IpAddr, PublicKey>,
+        packet: &[u8],
+    ) -> anyhow::Result<()> {
+        let Some(p) = acl::Packet::parse(packet) else { return Ok(()) };
+        let me = self.inner.networks.me();
+        // 只转发本机自己发出的
+        if !broadcast::eligible(view, &p) || routes.get(&p.src) != Some(&me) || !self.inner.broadcasts.allow()
+        {
+            return Ok(());
+        }
+        for m in view.members.values().filter(|m| m.device != me) {
+            if let Some(link) = self.inner.existing_peer(&m.device).and_then(|p| p.live_link()) {
+                let _ = link.send_packet(network, packet);
+            }
+        }
+        Ok(())
     }
 
     pub fn peer_status(&self, id: &PublicKey) -> Option<PeerStatus> {

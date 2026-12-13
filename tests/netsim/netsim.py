@@ -12,6 +12,7 @@ NAT 一律使用最严格的过滤：只接收曾经发送过的地址和端口�
 
 import fcntl
 import heapq
+import ipaddress
 import json
 import os
 import random
@@ -515,6 +516,50 @@ print('ok' if got == data else 'bad %d' % len(got))
 """
 
 
+GROUP_LISTEN = """
+import socket, struct, sys
+group, port, local = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('', port))
+if group != 'broadcast':
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(group) + socket.inet_aton(local))
+print('ready', flush=True)
+while True:
+    d, a = s.recvfrom(2048)
+    print(a[0], d.decode(), flush=True)
+"""
+
+GROUP_SEND = """
+import socket, sys
+dst, port, local = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local))
+s.bind((local, 0))
+s.sendto(b'hello', (dst, port))
+"""
+
+
+def group_heard(lab, dst, port, tries=5):
+    """a 发往 dst:port 的报文是否到达 b。"""
+    group = dst if 224 <= int(dst.split(".")[0]) < 240 else "broadcast"
+    listener = subprocess.Popen(in_ns("b", "python3", "-c", GROUP_LISTEN, group, str(port), lab.ip("b")),
+                                stdout=subprocess.PIPE, text=True)
+    try:
+        listener.stdout.readline()
+        os.set_blocking(listener.stdout.fileno(), False)
+        for _ in range(tries):
+            subprocess.run(in_ns("a", "python3", "-c", GROUP_SEND, dst, str(port), lab.ip("a")), check=True)
+            time.sleep(0.3)
+            line = listener.stdout.readline()
+            if line:
+                return line.split()[0] == lab.ip("a")
+        return False
+    finally:
+        listener.kill()
+
+
 def tcp_forward(at, port, size):
     out = subprocess.run(in_ns(at, "python3", "-c", TCP_ASK, str(port), str(size)), capture_output=True, text=True)
     return out.stdout.strip() == "ok"
@@ -896,6 +941,20 @@ def port_forward(bins):
             server.kill()
 
 
+def broadcast(bins):
+    """开启后转发 mDNS 和列出端口的广播；默认关闭，未列出的端口不转发。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 20)
+        cast = str(ipaddress.ip_network(lab.status("a")["networks"][0]["range"]).broadcast_address)
+        assert not group_heard(lab, "224.0.0.251", 5353, 2), "默认不应转发"
+        lab.ofl("a", "policy", "--broadcast", "on", "--broadcast-ports", "27015")
+        lab.until("b 收到策略", 10, lambda: lab.status("b")["networks"][0]["broadcast"])
+        assert group_heard(lab, "224.0.0.251", 5353), "应转发 mDNS"
+        assert group_heard(lab, cast, 27015), "应转发列出端口的广播"
+        assert not group_heard(lab, cast, 27016, 2), "不应转发未列出的端口"
+
+
 def idle_mapping(bins):
     """NAT 很快清除空闲映射时，连接仍能保持。"""
     with Lab(bins, a=home(1), b=home(2)) as lab:
@@ -913,7 +972,7 @@ def idle_mapping(bins):
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, switch_network, sleeping,
-    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward)}
+    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
 
 
 def main():
