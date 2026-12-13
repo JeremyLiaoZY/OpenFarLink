@@ -32,16 +32,28 @@ impl Bucket {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub period: u64,
+    /// 为陌生人协调的流量。
     pub bytes: u64,
+    /// 为陌生人转发的流量。
+    pub relay: u64,
 }
 
 impl Usage {
-    pub fn add(&mut self, bytes: u64, now: u64) {
+    fn roll(&mut self, now: u64) {
         let period = now / (30 * 86_400);
         if period != self.period {
-            *self = Self { period, bytes: 0 };
+            *self = Self { period, ..Self::default() };
         }
+    }
+
+    pub fn add(&mut self, bytes: u64, now: u64) {
+        self.roll(now);
         self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    pub fn add_relay(&mut self, bytes: u64, now: u64) {
+        self.roll(now);
+        self.relay = self.relay.saturating_add(bytes);
     }
 }
 
@@ -67,7 +79,9 @@ mod tests {
         u.add(5, 100);
         u.add(5, 200);
         assert_eq!(u.bytes, 10);
+        u.add_relay(7, 300);
+        assert_eq!(u.relay, 7);
         u.add(1, 31 * 86_400);
-        assert_eq!((u.period, u.bytes), (1, 1));
+        assert_eq!((u.period, u.bytes, u.relay), (1, 1, 0));
     }
 }

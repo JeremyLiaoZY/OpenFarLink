@@ -485,19 +485,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     notify_assist(&client)
 }
 
-/// 首次使用时说明默认会为陌生人协调连接（设计文档第 9 节）。告知之后才会开始提供。
+/// 首次使用时说明默认会为陌生人协调和转发（设计文档第 9 节）。告知之后才会开始提供。
 fn notify_assist(client: &Client) -> anyhow::Result<()> {
     if !client.status()?.assist.notice_needed {
         return Ok(());
     }
     println!(
         "\n── 关于互助 ──\n\
-         本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，你的设备也以同样方式\n\
-         得到他人的帮助。\n\
-           · 只转达加密的连接信息，不转发任何人的上网流量\n\
-           · 最多占用 1 Mbps、每月 1 GB，可在 ofl settings 中调整\n\
+         本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时\n\
+         为其转发；你的设备也以同样方式得到他人的帮助。\n\
+           · 转发的是两台设备之间端到端加密的数据，本机无法查看，也不会成为他人上网的出口\n\
+           · 协调最多占用 1 Mbps、每月 1 GB；转发默认不限流量，可用 ofl set relay-monthly-mb 等设置上限\n\
            · 本机的公网 IP 和端口会出现在公共节点名单中\n\
-         不希望提供时，运行：ofl set assist-strangers off"
+         只关闭转发：ofl set relay-strangers off；全部关闭：ofl set assist-strangers off"
     );
     client.call(&Request::Acknowledge)?;
     Ok(())
@@ -696,6 +696,16 @@ fn print_status(s: &Status) {
         }
     };
     println!("  为陌生人协调：{strangers}");
+    if a.strangers_enabled {
+        let relay = match (&a.paused, a.relay_strangers) {
+            (_, false) => "已关闭".to_string(),
+            (Some(_), true) => "已暂停".to_string(),
+            (None, true) => {
+                format!("{} 条通道，本月 {:.1} MB", a.stranger_relays, a.relay_month_bytes as f64 / 1e6)
+            }
+        };
+        println!("  为陌生人转发：{relay}");
+    }
     if a.trusted > 0 || a.relay_members {
         let relay = if a.relay_members { "已开启" } else { "未开启" };
         println!("  为自己人协调：{} 台，转发{relay}，{} 条转发中", a.trusted, a.relays);

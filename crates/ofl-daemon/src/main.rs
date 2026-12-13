@@ -116,7 +116,8 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     let socket = args.socket.clone().unwrap_or_else(ofl_api::default_socket);
     let listener = api::Listener::bind(&socket)?;
     let store = Store::open(&dir)?;
-    let (node, incoming) = start_node(&args, store.clone()).await?;
+    let region = load_region(&dir)?;
+    let (node, incoming) = start_node(&args, store.clone(), region).await?;
     let node = Arc::new(node);
     let forwards = forwards::Forwards::start(node.clone(), Some(store));
     tracing::info!("设备 ID {}，状态目录 {}", node.id(), dir.display());
@@ -158,9 +159,23 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
 /// 公共节点默认使用的 UDP 和 TCP 端口，与种子节点相同。
 const PUBLIC_PORT: u16 = 27272;
 
+/// 状态目录中的 region.txt：只为两端都在其中网段内的陌生人转发（设计文档 6.9）。
+fn load_region(dir: &std::path::Path) -> anyhow::Result<Option<Arc<ofl_node::Region>>> {
+    let path = dir.join("region.txt");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("无法读取 {}", path.display())),
+    };
+    let region = ofl_node::Region::parse(&text).with_context(|| format!("{} 格式有误", path.display()))?;
+    tracing::info!("只为本地区的陌生人转发，共 {} 个网段", region.len());
+    Ok(Some(Arc::new(region)))
+}
+
 async fn start_node(
     args: &RunArgs,
     store: Store,
+    region: Option<Arc<ofl_node::Region>>,
 ) -> anyhow::Result<(Node, tokio::sync::mpsc::Receiver<ofl_node::Incoming>)> {
     let mut settings: Settings = store.read("settings.json")?;
     if settings.device_name.is_empty() {
@@ -189,6 +204,7 @@ async fn start_node(
             allow_private: args.allow_private,
             publish_after: std::time::Duration::from_secs(args.publish_after),
             builtin_seeds: !args.no_builtin_seeds,
+            relay_region: region.clone(),
             ..Config::new(device.clone(), key.clone())
         };
         match Node::start(config).await {

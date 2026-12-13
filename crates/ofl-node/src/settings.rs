@@ -1,6 +1,6 @@
 //! 本机设置，保存在 `settings.json`。
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, bail};
 use ofl_identity::{NodeRef, PublicKey, record};
@@ -52,6 +52,12 @@ pub struct Settings {
     pub strangers_max: usize,
     pub strangers_kbps: u64,
     pub strangers_monthly_mb: u64,
+    /// 为陌生人转发（设计文档 6.9）。只有公网可达的设备会被选作转发节点。
+    pub relay_strangers: bool,
+    /// 为陌生人转发的单个会话速率、总速率（千比特每秒）和每月流量（MB）。0 表示不限。
+    pub relay_session_kbps: u64,
+    pub relay_total_kbps: u64,
+    pub relay_monthly_mb: u64,
     /// 向路由器申请端口映射。
     pub port_mapping: bool,
     /// 在局域网中广播匿名标识，以便互相发现。
@@ -90,6 +96,10 @@ impl Default for Settings {
             strangers_max: 256,
             strangers_kbps: 1000,
             strangers_monthly_mb: 1000,
+            relay_strangers: true,
+            relay_session_kbps: 0,
+            relay_total_kbps: 0,
+            relay_monthly_mb: 0,
             port_mapping: true,
             lan_discovery: true,
             subnet_routing: false,
@@ -118,7 +128,12 @@ impl Settings {
         own.chain(builtin).filter_map(|n| parse_node(n).ok()).collect()
     }
 
-    pub(crate) fn assist(&self, local_password: &str, allow_private: bool) -> ofl_assist::Config {
+    pub(crate) fn assist(
+        &self,
+        local_password: &str,
+        allow_private: bool,
+        region: Option<Arc<ofl_assist::Region>>,
+    ) -> ofl_assist::Config {
         ofl_assist::Config {
             strangers: self.assist_strangers && self.assist_notified,
             password: self.node_password.clone(),
@@ -127,6 +142,11 @@ impl Settings {
             max_strangers: self.strangers_max,
             stranger_rate: self.strangers_kbps as f64 * 1000.0 / 8.0,
             stranger_monthly: self.strangers_monthly_mb.saturating_mul(1_000_000),
+            stranger_relay: self.relay_strangers,
+            relay_session_rate: self.relay_session_kbps as f64 * 1000.0 / 8.0,
+            relay_total_rate: self.relay_total_kbps as f64 * 1000.0 / 8.0,
+            relay_monthly: self.relay_monthly_mb.saturating_mul(1_000_000),
+            region,
             allow_private,
             ..Default::default()
         }

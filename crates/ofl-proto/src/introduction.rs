@@ -74,6 +74,9 @@ pub struct RelayOffer {
     pub via: Option<NodeRef>,
     #[prost(bool, tag = "3")]
     pub member: bool,
+    /// 提出方到转发者的往返时间（毫秒），供对方按两端延迟之和选择。0 表示未知。
+    #[prost(uint32, tag = "4")]
+    pub rtt_ms: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

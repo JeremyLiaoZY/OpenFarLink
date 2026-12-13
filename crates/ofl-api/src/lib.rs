@@ -312,6 +312,10 @@ pub struct Assist {
     pub relays: usize,
     pub month_bytes: u64,
     pub relay_members: bool,
+    /// 为陌生人转发。
+    pub relay_strangers: bool,
+    pub stranger_relays: usize,
+    pub relay_month_bytes: u64,
     /// 名单中的公共节点数量。
     pub known_nodes: usize,
 }

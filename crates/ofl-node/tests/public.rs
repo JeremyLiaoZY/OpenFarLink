@@ -2,11 +2,12 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use common::*;
 use ofl_identity::SecretKey;
-use ofl_node::{Config, InviteOptions, Settings, settings::format_node, settings::parse_node};
+use ofl_node::{Config, InviteOptions, Region, Settings, settings::format_node, settings::parse_node};
+use ofl_transport::Route;
 
 /// 愿意为陌生人服务的节点。
 async fn volunteer(name: &str, seeds: Vec<String>) -> Device {
@@ -48,8 +49,74 @@ async fn public_nodes_are_enough() {
     invite(&a, &net, &c).await;
     connected(&a, &c, "直连", 20, direct).await;
     exchange(&mut a, &mut c, &net).await;
-    // 陌生人不能使用转发
-    assert!(a.node.helper_status().iter().all(|h| !h.relay));
+    // 公共节点默认也为陌生人转发
+    assert!(a.node.helper_status().iter().filter(|h| !h.member && h.connected).all(|h| h.relay));
+}
+
+/// 无法直连时经陌生人的节点转发；达到每月上限后停止。
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_relay() {
+    let node = volunteer("node", vec![]).await;
+    let seeds = vec![node_ref(&node)];
+    let (mut a, mut b) = (newcomer("a", seeds.clone()).await, newcomer("b", seeds).await);
+    block(&a, &b, true);
+    let relays = |d: &Device| d.node.helper_status().iter().any(|h| !h.member && h.relay);
+    until("节点愿意转发", 15, || relays(&a) && relays(&b)).await;
+    let net = a.node.create_network("home", None).unwrap();
+    invite(&a, &net, &b).await;
+    let via_node = |r| matches!(r, Route::Relay { member: false, .. });
+    connected(&a, &b, "经陌生人的节点转发", 20, via_node).await;
+    exchange(&mut a, &mut b, &net).await;
+    let stats = || node.node.assist_stats();
+    until("计入陌生人转发", 5, || stats().stranger_relays == 1 && stats().relay_month_bytes > 0).await;
+
+    node.node.update_settings(|s| s.relay_monthly_mb = 1).unwrap();
+    for _ in 0..1000 {
+        let _ = send(&a, &b, &net, 1280);
+        tokio::task::yield_now().await;
+    }
+    until("达到上限后停止转发", 10, || stats().stranger_relays == 0).await;
+    assert!(stats().relay_month_bytes >= 1_000_000);
+}
+
+/// 正在使用的转发节点离线后，换到另一个节点。
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_moves_when_node_leaves() {
+    let first = volunteer("n1", vec![]).await;
+    let second = volunteer("n2", vec![]).await;
+    let seeds = vec![node_ref(&first), node_ref(&second)];
+    let (mut a, mut b) = (newcomer("a", seeds.clone()).await, newcomer("b", seeds).await);
+    block(&a, &b, true);
+    let relays = |d: &Device| d.node.helper_status().iter().filter(|h| !h.member && h.relay).count();
+    until("两个节点都愿意转发", 15, || relays(&a) == 2 && relays(&b) == 2).await;
+    let net = a.node.create_network("home", None).unwrap();
+    invite(&a, &net, &b).await;
+    let via_node = |r| matches!(r, Route::Relay { member: false, .. });
+    connected(&a, &b, "转发", 20, via_node).await;
+    let used = |d: &Device| d.node.assist_stats().stranger_relays > 0;
+    until("确定使用的节点", 5, || used(&first) || used(&second)).await;
+    let (gone, other) = if used(&first) { (first, second) } else { (second, first) };
+    gone.node.shutdown().await;
+    until("另一个节点开始转发", 40, || used(&other)).await;
+    let new = other.node.node_id();
+    connected(&a, &b, "改经另一个节点转发", 30, |r| matches!(r, Route::Relay { via, .. } if via == new))
+        .await;
+    exchange(&mut a, &mut b, &net).await;
+}
+
+/// 只转发本地区时，本地区之外的设备得不到转发。
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_only_within_region() {
+    for (range, expected) in [("10.0.0.0/8", false), ("127.0.0.0/8", true)] {
+        let region = Some(Arc::new(Region::parse(range).unwrap()));
+        let settings = Settings { assist_strangers: true, assist_notified: true, ..settings("node") };
+        let node =
+            start(quick(Config { relay_region: region, ..config(&SecretKey::generate(), settings) })).await;
+        let guest = newcomer("guest", vec![node_ref(&node)]).await;
+        let served = || guest.node.helper_status().iter().find(|h| h.connected).map(|h| h.relay);
+        until("连接节点", 10, || served().is_some()).await;
+        assert_eq!(served(), Some(expected), "{range}");
+    }
 }
 
 /// 没有告知用户、用户关闭或暂停时，都不为陌生人服务。

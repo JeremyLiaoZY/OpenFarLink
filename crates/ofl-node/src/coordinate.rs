@@ -149,14 +149,23 @@ impl Inner {
         tokio::join!(punching, relaying);
     }
 
-    /// 从对方提供的转发方案中选出本机也能使用的一个。对方已按优先级排列。
+    /// 从对方提供的转发方案中选出本机也能使用的一个：同网络设备优先，其次按两端延迟之和从小到大
+    /// （设计文档 6.9）。
     async fn pick_relay(
         self: &Arc<Self>,
         peer: &PublicKey,
         offers: &[RelayOffer],
     ) -> Option<(RelayOffer, Arc<Helper>)> {
         let mode = self.relay_mode(peer);
-        for offer in offers.iter().take(MAX_RELAYS) {
+        let mut offers: Vec<_> = offers.iter().take(MAX_RELAYS).collect();
+        offers.sort_by_key(|o| {
+            let mine =
+                o.via.as_ref().and_then(|v| v.key()).and_then(|id| self.helper(&id)).map(|h| rtt_ms(&h));
+            // 本机没有驻留的节点，延迟未知，假定与对方相同
+            let theirs = o.rtt_ms.max(1);
+            (!o.member, theirs.saturating_add(mine.unwrap_or(theirs)))
+        });
+        for offer in offers {
             let Some(via) = offer.via.as_ref() else { continue };
             let allowed = match offer.member {
                 true => mode <= RelayMode::Members,
@@ -186,11 +195,12 @@ impl Inner {
             .filter(|h| if h.is_member() { mode <= RelayMode::Members } else { mode == RelayMode::Any })
             .filter(|h| !self.relay_failed(&h.id))
             .collect();
-        helpers.sort_by_key(|h| !h.is_member());
+        helpers.sort_by_key(|h| (!h.is_member(), rtt_ms(h)));
         let offer = |h: &Arc<Helper>| RelayOffer {
             ticket: random::<16>().to_vec(),
             via: Some(h.node.clone().unwrap_or_else(|| NodeRef::new(h.id, Vec::new(), String::new()))),
             member: h.is_member(),
+            rtt_ms: rtt_ms(h),
         };
         helpers.iter().take(MAX_RELAYS).map(offer).collect()
     }
@@ -353,6 +363,12 @@ fn progress(seen: &[SocketAddr]) -> Option<(i32, SocketAddr)> {
         && step.abs() <= MAX_STEP
         && diffs.iter().all(|d| d % step == 0 && (1..=4).contains(&(d / step)));
     regular.then_some((step, last))
+}
+
+/// 本机到该节点的往返时间（毫秒），至少为 1。
+fn rtt_ms(h: &Helper) -> u32 {
+    let rtt = h.conn.rtt(noq::PathId::ZERO).unwrap_or(std::time::Duration::from_secs(1));
+    u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX).max(1)
 }
 
 #[cfg(test)]

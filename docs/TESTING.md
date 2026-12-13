@@ -77,7 +77,9 @@ ofl status
 
 在防火墙和云服务商的安全组中放行 **UDP 7000 和 7001**。记下 `ofl status` 显示的节点 ID。
 
-`relay-members` 为持有口令的设备转发，默认关闭。首次运行 `ofl` 时会说明为陌生人协调的默认设置，不需要时执行 `ofl set assist-strangers off`。
+`relay-members` 为持有口令的设备转发，默认关闭。首次运行 `ofl` 时会说明为陌生人协调和转发的默认设置：只关闭转发执行 `ofl set relay-strangers off`，全部关闭执行 `ofl set assist-strangers off`。为陌生人转发默认不限流量，可用 `relay-session-kbps`、`relay-total-kbps`、`relay-monthly-mb` 设定上限。
+
+只为本地区转发时，在状态目录（Linux 为 `/var/lib/openfarlink`）放置 `region.txt`，每行一个网段，然后重启服务。
 
 ### 2. 第一台设备
 

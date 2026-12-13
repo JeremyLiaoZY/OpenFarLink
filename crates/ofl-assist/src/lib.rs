@@ -5,6 +5,7 @@
 
 mod limit;
 mod mailbox;
+mod region;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,11 +31,11 @@ use ofl_transport::{MAX_RELAYED, ProbeIn, Route, Transport, recv_message, remote
 use prost::Message as _;
 use tokio::sync::mpsc;
 
-pub use crate::limit::Usage;
 use crate::{
     limit::Bucket,
     mailbox::{Address, Mailboxes},
 };
+pub use crate::{limit::Usage, region::Region};
 
 type Ticket = [u8; 16];
 type Token = [u8; 32];
@@ -56,6 +57,14 @@ pub struct Config {
     /// 陌生人协调流量的总速率（字节每秒）和每月上限（字节）。
     pub stranger_rate: f64,
     pub stranger_monthly: u64,
+    /// 为陌生人转发（设计文档 6.9）。
+    pub stranger_relay: bool,
+    /// 为陌生人转发的单个会话速率、总速率（字节每秒）和每月流量（字节）。0 表示不限。
+    pub relay_session_rate: f64,
+    pub relay_total_rate: f64,
+    pub relay_monthly: u64,
+    /// 设置后，只为两端都在此范围内的陌生人转发。
+    pub region: Option<Arc<Region>>,
     pub max_relays: usize,
     /// 允许检查私有地址的可达性。仅用于测试。
     pub allow_private: bool,
@@ -72,7 +81,12 @@ impl Default for Config {
             max_per_ip: 16,
             stranger_rate: 125_000.0,
             stranger_monthly: 1_000_000_000,
-            max_relays: 256,
+            stranger_relay: false,
+            relay_session_rate: 0.0,
+            relay_total_rate: 0.0,
+            relay_monthly: 0,
+            region: None,
+            max_relays: 1024,
             allow_private: false,
         }
     }
@@ -104,6 +118,22 @@ const TICKET_TTL: Duration = Duration::from_secs(30);
 const EVENT_QUEUE: usize = 256;
 /// 同时进行的可达性检查数量。
 const MAX_CHECKS: usize = 8;
+/// 转发通道无数据这么久后关闭。
+const RELAY_IDLE: Duration = Duration::from_secs(300);
+
+/// 一条转发通道。
+struct Channel {
+    ends: [Connection; 2],
+    /// 至少一端是陌生人，受陌生人转发的限制。
+    stranger: bool,
+    rate: Option<Bucket>,
+    last: Instant,
+}
+
+/// 速率为 0 表示不限。
+fn bucket(rate: f64, now: Instant) -> Option<Bucket> {
+    (rate > 0.0).then(|| Bucket::new(rate, (rate / 4.0).max(64_000.0), now))
+}
 
 struct Pending {
     owner: ClientId,
@@ -119,9 +149,10 @@ struct State {
     observers: HashMap<SessionId, ProbeKey>,
     mail: Mailboxes,
     pending: HashMap<Ticket, Pending>,
-    /// 通道号到两端连接。
-    channels: HashMap<u32, [Connection; 2]>,
+    channels: HashMap<u32, Channel>,
     traffic: Bucket,
+    /// 陌生人转发的总速率。
+    relay_traffic: Option<Bucket>,
     usage: Usage,
 }
 
@@ -131,7 +162,11 @@ pub struct Stats {
     pub strangers: usize,
     pub trusted: usize,
     pub relays: usize,
+    /// 其中为陌生人转发的通道。
+    pub stranger_relays: usize,
     pub month_bytes: u64,
+    /// 本月为陌生人转发的流量。
+    pub relay_month_bytes: u64,
 }
 
 pub struct Assist {
@@ -158,7 +193,7 @@ impl Drop for Served<'_> {
         s.remove_client(self.id);
         s.observers.remove(&self.session);
         s.pending.retain(|_, p| p.conn.stable_id() != self.conn.stable_id());
-        s.channels.retain(|_, ends| ends.iter().all(|c| c.stable_id() != self.conn.stable_id()));
+        s.channels.retain(|_, c| c.ends.iter().all(|c| c.stable_id() != self.conn.stable_id()));
         drop(s);
         if !self.member {
             self.conn.close(0u32.into(), b"done");
@@ -196,6 +231,7 @@ impl Assist {
         let now = Instant::now();
         let state = State {
             traffic: Bucket::new(config.stranger_rate, config.stranger_rate * 4.0, now),
+            relay_traffic: bucket(config.relay_total_rate, now),
             config,
             clients: HashMap::new(),
             tokens: HashMap::new(),
@@ -218,16 +254,24 @@ impl Assist {
     pub fn configure(&self, change: impl FnOnce(&mut Config)) {
         let mut s = self.state.lock().unwrap();
         change(&mut s.config);
-        s.traffic = Bucket::new(s.config.stranger_rate, s.config.stranger_rate * 4.0, Instant::now());
+        let now = Instant::now();
+        s.traffic = Bucket::new(s.config.stranger_rate, s.config.stranger_rate * 4.0, now);
+        s.relay_traffic = bucket(s.config.relay_total_rate, now);
         if !s.config.strangers {
             let gone: Vec<_> =
                 s.clients.iter().filter(|(_, c)| c.trust == Trust::Stranger).map(|(id, _)| *id).collect();
             gone.into_iter().for_each(|id| s.remove_client(id));
         }
-        if !s.config.relay {
-            s.channels.clear();
-            s.pending.clear();
+        let rate = s.config.relay_session_rate;
+        for c in s.channels.values_mut().filter(|c| c.stranger) {
+            c.rate = bucket(rate, now);
         }
+        // 不再允许的通道和等待中的票据立即作废
+        let ids: Vec<ClientId> = s.clients.keys().copied().collect();
+        let allowed: HashSet<ClientId> = ids.into_iter().filter(|id| s.relays_for(*id)).collect();
+        s.pending.retain(|_, p| allowed.contains(&p.owner));
+        let (relay, stranger_relay) = (s.config.relay, s.config.stranger_relay);
+        s.channels.retain(|_, c| if c.stranger { stranger_relay } else { relay });
     }
 
     pub fn config(&self) -> Config {
@@ -245,7 +289,9 @@ impl Assist {
             strangers,
             trusted: s.clients.len() - strangers,
             relays: s.channels.len(),
+            stranger_relays: s.channels.values().filter(|c| c.stranger).count(),
             month_bytes: s.usage.bytes,
+            relay_month_bytes: s.usage.relay,
         }
     }
 
@@ -314,7 +360,7 @@ impl Assist {
         let relay = {
             let mut s = self.state.lock().unwrap();
             s.observers.insert(session, key);
-            s.config.relay && s.clients.get(&id).is_some_and(|c| c.trust != Trust::Stranger)
+            s.relays_for(id)
         };
         let registered = Registered {
             observed: observed.map(|a| a.to_string()).unwrap_or_default(),
@@ -526,13 +572,33 @@ impl Assist {
         }
         let channel = u32::from_be_bytes(data[1..5].try_into().unwrap());
         let to = {
-            let s = self.state.lock().unwrap();
-            let Some([a, b]) = s.channels.get(&channel) else { return };
-            match from.stable_id() {
+            let now = Instant::now();
+            let mut guard = self.state.lock().unwrap();
+            let s = &mut *guard;
+            let Some(c) = s.channels.get_mut(&channel) else { return };
+            let [a, b] = &c.ends;
+            let to = match from.stable_id() {
                 id if id == a.stable_id() => b.clone(),
                 id if id == b.stable_id() => a.clone(),
                 _ => return,
+            };
+            c.last = now;
+            if c.stranger {
+                // 超出速率的包直接丢弃，由两端的拥塞控制自行降速
+                let size = data.len() as f64;
+                if c.rate.as_mut().is_some_and(|b| !b.take(size, now))
+                    || s.relay_traffic.as_mut().is_some_and(|b| !b.take(size, now))
+                {
+                    return;
+                }
+                s.usage.add_relay(data.len() as u64, now_unix());
+                if s.relay_exhausted() {
+                    tracing::info!("为陌生人转发的流量已达本月上限，停止转发");
+                    s.channels.retain(|_, c| !c.stranger);
+                    return;
+                }
             }
+            to
         };
         let mut data = data.try_into_mut().unwrap_or_else(|d| BytesMut::from(&d[..]));
         data[0] = DATAGRAM_RELAY_IN;
@@ -609,18 +675,35 @@ impl State {
         delivered
     }
 
+    fn relay_exhausted(&mut self) -> bool {
+        self.usage.add_relay(0, now_unix());
+        self.config.relay_monthly > 0 && self.usage.relay >= self.config.relay_monthly
+    }
+
+    /// 是否为该设备转发。陌生人须在本地区之内（设计文档 6.9）。
+    fn relays_for(&mut self, id: ClientId) -> bool {
+        let Some(c) = self.clients.get(&id) else { return false };
+        match c.trust {
+            Trust::Stranger => {
+                let ip = c.ip;
+                let in_region =
+                    self.config.region.as_ref().is_none_or(|r| ip.is_some_and(|ip| r.contains(ip)));
+                self.config.stranger_relay && in_region && !self.relay_exhausted()
+            }
+            Trust::Member | Trust::Password => self.config.relay,
+        }
+    }
+
     fn open_relay(&mut self, id: ClientId, conn: &Connection, ticket: Ticket) {
         let refuse = event::Kind::RelayRefused(RelayRefused { ticket: ticket.to_vec() });
         self.pending.retain(|_, p| p.since.elapsed() < TICKET_TTL);
-        let Some(client) = self.clients.get(&id) else { return };
-        let events = client.events.clone();
-        if !self.config.relay
-            || client.trust == Trust::Stranger
-            || self.channels.len() >= self.config.max_relays
-        {
+        self.channels.retain(|_, c| c.last.elapsed() < RELAY_IDLE);
+        if !self.relays_for(id) || self.channels.len() >= self.config.max_relays {
             self.notify(id, refuse);
             return;
         }
+        let Some(client) = self.clients.get(&id) else { return };
+        let (events, trust) = (client.events.clone(), client.trust);
         match self.pending.remove(&ticket) {
             // 同一设备重复出示，继续等待另一方
             Some(p) if p.owner == id => {
@@ -634,7 +717,12 @@ impl State {
                         break n;
                     }
                 };
-                self.channels.insert(channel, [p.conn, conn.clone()]);
+                let other = self.clients.get(&p.owner).map(|c| c.trust);
+                let stranger = trust == Trust::Stranger || other == Some(Trust::Stranger);
+                let now = Instant::now();
+                let rate = if stranger { bucket(self.config.relay_session_rate, now) } else { None };
+                let c = Channel { ends: [p.conn, conn.clone()], stranger, rate, last: now };
+                self.channels.insert(channel, c);
                 tracing::debug!("开始转发，当前 {} 条通道", self.channels.len());
                 let ready = event::Kind::RelayReady(RelayReady { ticket: ticket.to_vec(), channel });
                 let _ = p.events.try_send(ready.clone().into());

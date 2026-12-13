@@ -59,6 +59,7 @@ pub use crate::{
     settings::Settings,
     store::Store,
 };
+pub use ofl_assist::Region;
 
 /// 同时等待验证身份的设备连接上限。
 const MAX_UNVERIFIED: usize = 64;
@@ -90,6 +91,8 @@ pub struct Config {
     pub settle: Duration,
     /// 使用程序预置的种子节点。测试中关闭，以免连接真实节点。
     pub builtin_seeds: bool,
+    /// 设置后，只为两端都在此范围内的陌生人转发（设计文档 6.9）。
+    pub relay_region: Option<Arc<ofl_assist::Region>>,
 }
 
 impl Config {
@@ -106,6 +109,7 @@ impl Config {
             publish_after: Duration::from_secs(3600),
             settle: Duration::from_secs(5),
             builtin_seeds: true,
+            relay_region: None,
         }
     }
 }
@@ -137,6 +141,8 @@ struct Cache {
     nodes: Vec<Vec<u8>>,
     usage_period: u64,
     usage_bytes: u64,
+    #[serde(default)]
+    usage_relay: u64,
 }
 
 type Offers = HashMap<SessionId, (PublicKey, mpsc::Sender<Reply>)>;
@@ -333,7 +339,9 @@ impl Inner {
     }
 
     fn configure_assist(&self) {
-        let mut config = self.settings.borrow().assist(&self.local_password, self.config.allow_private);
+        let region = self.config.relay_region.clone();
+        let mut config =
+            self.settings.borrow().assist(&self.local_password, self.config.allow_private, region);
         config.strangers &= self.paused.lock().unwrap().is_none();
         self.assist.configure(|c| *c = config);
     }
@@ -347,6 +355,7 @@ impl Inner {
             nodes: self.directory.lock().unwrap().export(),
             usage_period: usage.period,
             usage_bytes: usage.bytes,
+            usage_relay: usage.relay,
         };
         drop(addresses);
         if let Err(e) = store.write("cache.json", &cache) {
@@ -409,8 +418,13 @@ impl Node {
         }
         let directory = Arc::new(Mutex::new(directory));
         let local_password: String = random::<16>().iter().map(|b| format!("{b:02x}")).collect();
-        let assist_config = config.settings.assist(&local_password, config.allow_private);
-        let usage = ofl_assist::Usage { period: cache.usage_period, bytes: cache.usage_bytes };
+        let assist_config =
+            config.settings.assist(&local_password, config.allow_private, config.relay_region.clone());
+        let usage = ofl_assist::Usage {
+            period: cache.usage_period,
+            bytes: cache.usage_bytes,
+            relay: cache.usage_relay,
+        };
         let assist = Assist::new(transport.clone(), directory.clone(), observe_port, assist_config, usage);
         tracing::info!(
             "设备 {:?} 已启动，节点 ID {}，UDP 端口 {port} 和 {observe_port}",

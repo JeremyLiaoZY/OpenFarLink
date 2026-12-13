@@ -776,6 +776,9 @@ impl Server {
                 relays: stats.relays,
                 month_bytes: stats.month_bytes,
                 relay_members: settings.relay_members,
+                relay_strangers: settings.relay_strangers,
+                stranger_relays: stats.stranger_relays,
+                relay_month_bytes: stats.relay_month_bytes,
             },
             notices,
             forwards: self

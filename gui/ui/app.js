@@ -294,9 +294,10 @@ function renderBanner() {
     for (const n of status.notices) items.push(h("div", { class: "notice" }, n));
     if (status.assist.notice_needed) {
       items.push(h("div", { class: "notice" },
-        "本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，只转达加密的连接信息，" +
-        "最多占用 1 Mbps、每月 1 GB，本机的公网地址会出现在公共节点名单中。" +
-        "不希望提供时，以管理员身份运行 ofl set assist-strangers off。",
+        "本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时转发" +
+        "两台设备之间端到端加密的数据。本机无法查看这些数据，也不会成为他人上网的出口。" +
+        "转发默认不限流量，本机的公网地址会出现在公共节点名单中。" +
+        "只关闭转发：ofl set relay-strangers off；全部关闭：ofl set assist-strangers off（需管理员身份）。",
         h("button", {
           class: "link",
           onclick: () => api({ cmd: "acknowledge" }).then(refresh, alertError),
