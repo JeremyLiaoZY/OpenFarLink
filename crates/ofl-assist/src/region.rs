@@ -1,6 +1,7 @@
 //! 只为本地区转发时使用的地址范围（设计文档 6.9）。
 //!
 //! 由节点运营者提供，每行一个网段，例如 `1.0.1.0/24` 或 `240e::/20`，`#` 之后为注释。
+//! 也可写成“起始地址 数量”，例如 `1.0.1.0 1536`，与各地区互联网注册机构发布的分配记录一致。
 
 use std::net::IpAddr;
 
@@ -60,6 +61,11 @@ fn number(ip: IpAddr) -> u128 {
 }
 
 fn parse_net(s: &str) -> Option<(u128, u128)> {
+    if let Some((ip, count)) = s.split_once(char::is_whitespace) {
+        let start = number(ip.trim().parse().ok()?);
+        let count: u128 = count.trim().parse().ok().filter(|c| *c > 0)?;
+        return Some((start, start.checked_add(count - 1)?));
+    }
     let (ip, prefix) = s.split_once('/').unwrap_or((s, ""));
     let ip: IpAddr = ip.trim().parse().ok()?;
     let max = if ip.is_ipv4() { 32 } else { 128 };
@@ -80,12 +86,13 @@ mod tests {
 
     #[test]
     fn matches_listed_networks() {
-        let r = Region::parse("# 注释\n1.0.1.0/24\n1.0.2.0/23 # 合并\n240e::/20\n\n8.8.8.8\n").unwrap();
-        assert_eq!(r.len(), 3);
-        for ip in ["1.0.1.0", "1.0.3.255", "240e:1::1", "8.8.8.8", "::ffff:1.0.1.9"] {
+        let text = "# 注释\n1.0.1.0/24\n1.0.2.0/23 # 合并\n240e::/20\n\n8.8.8.8\n9.0.0.0 1536\n";
+        let r = Region::parse(text).unwrap();
+        assert_eq!(r.len(), 4);
+        for ip in ["1.0.1.0", "1.0.3.255", "240e:1::1", "8.8.8.8", "::ffff:1.0.1.9", "9.0.5.255"] {
             assert!(r.contains(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.0.0.255", "1.0.4.0", "2400::1", "8.8.8.9", "::1"] {
+        for ip in ["1.0.0.255", "1.0.4.0", "2400::1", "8.8.8.9", "::1", "9.0.6.0"] {
             assert!(!r.contains(ip.parse().unwrap()), "{ip}");
         }
         assert!(Region::parse("1.2.3.4/33").is_err());

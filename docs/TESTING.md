@@ -81,7 +81,16 @@ ofl status
 
 `relay-members` 为持有口令的设备转发，默认关闭。首次运行 `ofl` 时会说明为陌生人协调和转发的默认设置：只关闭转发执行 `ofl set relay-strangers off`，全部关闭执行 `ofl set assist-strangers off`。为陌生人转发默认不限流量，可用 `relay-session-kbps`、`relay-total-kbps`、`relay-monthly-mb` 设定上限。
 
-只为本地区转发时，在状态目录（Linux 为 `/var/lib/openfarlink`）放置 `region.txt`，每行一个网段，然后重启服务。
+只为本地区转发时，在状态目录（Linux 为 `/var/lib/openfarlink`）放置 `region.txt`，每行一个网段（如 `1.0.1.0/24`）或“起始地址 数量”，然后重启服务。例如由 APNIC 的分配记录生成中国大陆的网段：
+
+```text
+curl -s https://ftp.apnic.net/stats/apnic/delegated-apnic-latest \
+  | awk -F'|' '$2=="CN" && $3=="ipv4" {print $4, $5} $2=="CN" && $3=="ipv6" {print $4"/"$5}' \
+  | sudo tee /var/lib/openfarlink/region.txt > /dev/null
+sudo systemctl restart openfarlink
+```
+
+启动日志中会出现“只为本地区的陌生人转发，共 N 个网段”。
 
 ### 2. 第一台设备
 
