@@ -69,13 +69,15 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17 -p ofl-daemon -p
 安装为独立节点，它不加入网络，也不创建虚拟网卡。口令请换成自己的：
 
 ```text
-ofld install --public-only --port 7000
+ofld install --public-only
 ofl set node-password <口令>
 ofl set relay-members on
 ofl status
 ```
 
-在防火墙和云服务商的安全组中放行 **UDP 7000 和 7001**。记下 `ofl status` 显示的节点 ID。
+公共节点默认使用端口 27272。在防火墙和云服务商的安全组中放行 **UDP 27272、UDP 27273 和 TCP 27272**。记下 `ofl status` 显示的节点 ID。
+
+也可以用容器运行，见 [docker/Dockerfile](../docker/Dockerfile) 开头的说明。
 
 `relay-members` 为持有口令的设备转发，默认关闭。首次运行 `ofl` 时会说明为陌生人协调和转发的默认设置：只关闭转发执行 `ofl set relay-strangers off`，全部关闭执行 `ofl set assist-strangers off`。为陌生人转发默认不限流量，可用 `relay-session-kbps`、`relay-total-kbps`、`relay-monthly-mb` 设定上限。
 
@@ -86,7 +88,7 @@ ofl status
 ```text
 ofld install
 ofl create home
-ofl node add <节点 ID>@<公网 IP>:7000#<口令>
+ofl node add <节点 ID>@<公网 IP>:27272#<口令>
 ofl invite
 ```
 
