@@ -2,7 +2,7 @@
 
 把分布在各地的个人设备连成一个虚拟局域网。节点对等，没有账号，也没有必须依赖的中心服务器。
 
-> **当前状态：早期开发，不可用于生产。** 创建网络、邀请设备、直连、转发和公共节点互助均已实现，并通过了模拟网络测试，真实网络的测试还很有限。代码尚未经过安全审计，协议和数据格式可能变化。
+> **当前状态：早期开发，不可用于生产。** 创建网络、邀请设备、直连、转发和公共节点互助均已实现，并通过了模拟网络测试和少量真实设备测试。代码尚未经过安全审计，协议和数据格式可能变化。
 
 *OpenFarLink is a peer-to-peer virtual LAN for personal devices, written in Rust and built on QUIC. It is in early development and has no usable release yet. Documentation is currently in Chinese.*
 
@@ -64,8 +64,9 @@ ofl approve <指纹>
 | M0 | 验证打洞、QUIC 多路径和转发切换 |
 | M1 | 使用自己的节点组网：身份、邀请、Windows 与 Linux 程序 |
 | M2 | 公共节点互助、同网络转发、网络切换 |
-| M3 | 公共转发、DHT、设备名解析、图形界面 |
-| M4 | 移动端与 macOS |
+| M3 | 设备名解析、访问控制、子网路由、端口转发、TCP 443 回退、图形界面 |
+| M4 | 为陌生人转发、自建 DHT |
+| M5 | 移动端与 macOS |
 
 ## 参与
 
