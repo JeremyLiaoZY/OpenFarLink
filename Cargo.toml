@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# 图形界面依赖 WebView，单独构建，见 gui/README.md
+exclude = ["gui"]
 
 [workspace.package]
 version = "0.1.0"
