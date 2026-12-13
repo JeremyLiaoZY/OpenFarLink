@@ -290,12 +290,18 @@ impl Assist {
         let Some(request::Kind::Register(register)) = first.await.context("对方没有登记")??.kind else {
             bail!("首条消息必须是登记");
         };
-        let observed = match remote_route(&self.transport.mux, &conn) {
+        let route = remote_route(&self.transport.mux, &conn);
+        // 经 TCP 连入时，看到的地址不是对方的 UDP 地址，不能用于打洞，但仍按来源限制连接数
+        let observed = match route {
             Some(Route::Direct { addr, .. }) => Some(addr),
             _ => None,
         };
+        let source = match route {
+            Some(Route::Direct { addr, .. } | Route::Tcp { addr, .. }) => Some(addr.ip()),
+            _ => None,
+        };
         let (events, mut outbox) = mpsc::channel(EVENT_QUEUE);
-        let id = match self.admit(&register, member, observed.map(|a| a.ip()), events.clone()) {
+        let id = match self.admit(&register, member, source, events.clone()) {
             Ok(id) => id,
             Err(reason) => {
                 conn.close(1u32.into(), reason.as_bytes());

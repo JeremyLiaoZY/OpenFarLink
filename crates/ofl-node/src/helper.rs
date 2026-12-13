@@ -25,7 +25,7 @@ use ofl_proto::{
     },
     probe::{Kind, Probe, ProbeKey, SessionId},
 };
-use ofl_transport::{RelayPort, Route, SockId, recv_message, remote_route, send_message};
+use ofl_transport::{RelayPort, Route, SockId, StreamLink, recv_message, remote_route, send_message};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Inner, coordinate::Carrier, network::now_unix, session::Session};
@@ -255,7 +255,8 @@ pub async fn run_node(inner: &Arc<Inner>, node: &NodeRef) -> anyhow::Result<()> 
             Err(_) => d.fail(&id),
         }
     }
-    let conn = conn?;
+    // TCP 通道须在连接期间保持
+    let (conn, _tcp) = conn?;
     let _close = CloseOnDrop(conn.clone());
     let (send, recv) = conn.open_bi().await?;
     let result = run(inner, conn.clone(), send, recv, id, Some(node.clone())).await;
@@ -279,8 +280,46 @@ fn explain(reason: &str) -> String {
     }
 }
 
-/// 依次尝试每个地址。每次使用全新的临时密钥，节点无法据此跟踪本机（设计文档 6.1）。
-async fn connect(inner: &Inner, id: PublicKey, addrs: &[String]) -> anyhow::Result<Connection> {
+/// UDP 不通时依次尝试的 TCP 端口：与 UDP 相同的端口和 443（设计文档 6.8）。
+fn tcp_targets(addr: SocketAddr) -> Vec<SocketAddr> {
+    let mut out = vec![addr];
+    if addr.port() != 443 {
+        out.push(SocketAddr::new(addr.ip(), 443));
+    }
+    out
+}
+
+/// 依次尝试每个地址，先 UDP 后 TCP。每次使用全新的临时密钥，节点无法据此跟踪本机（设计文档 6.1）。
+async fn connect(
+    inner: &Inner,
+    id: PublicKey,
+    addrs: &[String],
+) -> anyhow::Result<(Connection, Option<StreamLink>)> {
+    let (conn, failed) = connect_udp(inner, id, addrs).await;
+    let last = match conn {
+        Ok(conn) => return Ok((conn, None)),
+        Err(e) => e,
+    };
+    for addr in failed.into_iter().flat_map(tcp_targets) {
+        let Ok(link) = ofl_transport::connect_stream(&inner.transport.mux, addr).await else { continue };
+        match inner.transport.connect(&SecretKey::generate(), link.route, id, ALPN_NODE).await {
+            Ok(conn) => {
+                tracing::info!("UDP 无法连接节点 {id:?}，改经 TCP {addr}");
+                return Ok((conn, Some(link)));
+            }
+            Err(e) => tracing::debug!("经 TCP {addr} 连接节点失败：{e:#}"),
+        }
+    }
+    Err(last)
+}
+
+/// 返回 UDP 连接的结果，失败时一并返回尝试过的地址。
+async fn connect_udp(
+    inner: &Inner,
+    id: PublicKey,
+    addrs: &[String],
+) -> (anyhow::Result<Connection>, Vec<SocketAddr>) {
+    let mut tried = Vec::new();
     let mut last = anyhow::anyhow!("没有可用的地址");
     for addr in addrs {
         let targets: Vec<_> = match addr.parse::<SocketAddr>() {
@@ -297,12 +336,13 @@ async fn connect(inner: &Inner, id: PublicKey, addrs: &[String]) -> anyhow::Resu
             let Some(sock) = inner.main_socket(addr.is_ipv6()) else { continue };
             let route = Route::Direct { sock, addr };
             match inner.transport.connect(&SecretKey::generate(), route, id, ALPN_NODE).await {
-                Ok(conn) => return Ok(conn),
+                Ok(conn) => return (Ok(conn), tried),
                 Err(e) => last = e.context(format!("{addr}")),
             }
+            tried.push(addr);
         }
     }
-    Err(last)
+    (Err(last), tried)
 }
 
 async fn run(

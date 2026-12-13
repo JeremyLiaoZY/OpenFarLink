@@ -2,7 +2,7 @@
 
 把分布在各地的个人设备连成一个虚拟局域网。节点对等，没有账号，也没有必须依赖的中心服务器。
 
-> **当前状态：早期开发，不可用于生产。** 创建网络、邀请设备、直连、转发和公共节点互助均已实现，并通过了模拟网络测试和少量真实设备测试。代码尚未经过安全审计，协议和数据格式可能变化。
+> **当前状态：早期开发，不可用于生产。** 创建网络、邀请设备、直连、转发、公共节点互助、设备名解析、访问控制、子网路由和端口转发均已实现，并通过了模拟网络测试和少量真实设备测试。代码尚未经过安全审计，协议和数据格式可能变化。
 
 *OpenFarLink is a peer-to-peer virtual LAN for personal devices, written in Rust and built on QUIC. It is in early development and has no usable release yet. Documentation is currently in Chinese.*
 
@@ -53,7 +53,18 @@ ofl join "<邀请链接>"
 ofl approve <指纹>
 ```
 
-用 `ofl status` 查看虚拟 IP 和连接情况。
+用 `ofl status` 查看虚拟 IP 和连接情况。其他设备可以用名称访问，例如 `ssh nas.home.ofl.internal`。
+
+常用的管理命令：
+
+```text
+ofl policy --default deny                         # 设备之间默认不能互访
+ofl rule add --to nas --proto tcp --port 22,445   # 再放行需要的访问
+ofl member set nas --subnet 192.168.1.0/24        # 批准 nas 发布其所在网段
+ofl set subnet-routing on                         # 在 nas 上同意为其他成员转发（目前仅 Linux）
+ofl forward add nas:3389 --local 13389            # 把本机端口转发到 nas，不经虚拟网卡
+ofl policy --broadcast on                         # 转发 mDNS、SSDP 等局域网发现报文
+```
 
 目前还没有预置的公共节点，**至少需要一台有公网 IP 的机器作为节点**，设置方法见[测试指南](docs/TESTING.md#真实网络)。
 
@@ -64,7 +75,7 @@ ofl approve <指纹>
 | M0 | 验证打洞、QUIC 多路径和转发切换 |
 | M1 | 使用自己的节点组网：身份、邀请、Windows 与 Linux 程序 |
 | M2 | 公共节点互助、同网络转发、网络切换 |
-| M3 | 设备名解析、访问控制、子网路由、端口转发、TCP 443 回退、图形界面 |
+| M3 | 设备名解析、访问控制、子网路由、端口转发、广播转发、TCP 备用通道、图形界面 |
 | M4 | 为陌生人转发、自建 DHT |
 | M5 | 移动端与 macOS |
 

@@ -39,6 +39,11 @@ pub enum Route {
         via: PublicKey,
         member: bool,
     },
+    /// UDP 不通时经 TCP 连接传递 QUIC 包，`id` 由 [`Mux::add_stream`] 分配。
+    Tcp {
+        id: u32,
+        addr: SocketAddr,
+    },
 }
 
 impl Route {
@@ -52,6 +57,7 @@ impl Route {
             Self::Direct { .. } => 0,
             Self::Relay { member: true, .. } => 1,
             Self::Relay { member: false, .. } => 2,
+            Self::Tcp { .. } => 3,
         }
     }
 }
@@ -62,6 +68,7 @@ impl fmt::Display for Route {
             Self::Direct { sock, addr } => write!(f, "直连 {addr}（套接字 {sock}）"),
             Self::Relay { via, member: true, .. } => write!(f, "经同网络设备 {via:?} 转发"),
             Self::Relay { via, member: false, .. } => write!(f, "经节点 {via:?} 转发"),
+            Self::Tcp { addr, .. } => write!(f, "经 TCP 连接 {addr}"),
         }
     }
 }
@@ -271,8 +278,15 @@ impl Mux {
         Route::Relay { id, via, member }
     }
 
+    /// 登记一条 TCP 连接，发往它的包会交给 `tx`。
+    pub fn add_stream(&self, addr: SocketAddr, tx: mpsc::Sender<Bytes>) -> Route {
+        let id = self.next_relay.fetch_add(1, Ordering::Relaxed);
+        self.relays.write().unwrap().insert(id, tx);
+        Route::Tcp { id, addr }
+    }
+
     pub fn remove_relay(&self, route: Route) {
-        if let Route::Relay { id, .. } = route {
+        if let Route::Relay { id, .. } | Route::Tcp { id, .. } = route {
             self.relays.write().unwrap().remove(&id);
         }
     }
@@ -475,7 +489,7 @@ impl noq::UdpSender for MuxSender {
             return Poll::Ready(Ok(()));
         }
         match route {
-            Route::Relay { id, .. } => {
+            Route::Relay { id, .. } | Route::Tcp { id, .. } => {
                 if let Some(tx) = self.mux.relays.read().unwrap().get(&id) {
                     for seg in t.contents.chunks(t.segment_size.unwrap_or(t.contents.len()).max(1)) {
                         let _ = tx.try_send(Bytes::copy_from_slice(seg));

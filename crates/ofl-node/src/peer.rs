@@ -534,6 +534,8 @@ fn allowed(mode: RelayMode, route: &Route) -> bool {
         Route::Direct { .. } => true,
         Route::Relay { member: true, .. } => mode <= RelayMode::Members,
         Route::Relay { member: false, .. } => mode == RelayMode::Any,
+        // 只用于连接节点
+        Route::Tcp { .. } => false,
     }
 }
 

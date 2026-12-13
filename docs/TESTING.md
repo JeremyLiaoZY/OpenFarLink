@@ -38,6 +38,13 @@ sudo python3 tests/netsim/netsim.py target/release
 | `restart` | 设备突然断电后重启，自动恢复连接 |
 | `idle_mapping` | NAT 很快清除空闲映射时保持连接 |
 | `steady` | 网络正常时，空闲和低流量下不误判中断 |
+| `names` | 用设备名查询其他设备的虚拟地址 |
+| `access_rules` | 默认拒绝时只放行规则允许的访问，本机发起连接的回包不受影响 |
+| `subnet_routes` | 经发布设备访问其局域网中没有安装客户端的设备。主机没有 nft 和 iptables 时，只检查包能到达，不检查源地址转换 |
+| `port_forward` | 本机端口经 QUIC 流转发到对方，并受访问规则约束 |
+| `broadcast` | 开启后转发 mDNS 和列出端口的广播，未列出的端口不转发 |
+
+模拟网络只传递 UDP，TCP 备用通道由 `ofl-node` 的 `falls_back_to_tcp_when_udp_is_blocked` 测试覆盖。
 
 ## 性能
 
@@ -107,6 +114,11 @@ ofl approve <指纹>
 | 网络切换 | 保持 SSH 连接，从 Wi-Fi 换到有线 |
 | 休眠唤醒 | 合上笔记本几分钟后再打开 |
 | 移除成员 | 执行 `ofl member remove <设备名>`，对方应立即断开 |
+| 设备名 | `ping <设备名>.<网络名>.ofl.internal`，并确认访问其他网站不受影响 |
+| 访问控制 | `ofl policy --default deny` 后，只有 `ofl rule add` 放行的端口能访问 |
+| 子网路由 | 在 Linux 设备上发布所在网段，从另一台设备访问该网段中的打印机或 NAS |
+| 广播 | 开启后，在另一台设备上能发现对方局域网中的 mDNS 服务，或局域网游戏能互相看到 |
+| UDP 被封锁 | 在只放行 TCP 的网络中加入并互访，节点需设置 `ofl set tcp-port 443` |
 
 请记录双方的网络类型、最终路径和建立用时。
 

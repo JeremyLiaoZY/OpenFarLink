@@ -53,6 +53,21 @@ async fn relays_when_direct_is_impossible() {
     .await;
 }
 
+/// a 所在网络封锁 UDP：经 TCP 连接节点，再经节点转发与 b 互通。
+#[tokio::test(flavor = "multi_thread")]
+async fn falls_back_to_tcp_when_udp_is_blocked() {
+    let server = server(true).await;
+    let (mut a, mut b) = (device("a").await, device("b").await);
+    block(&a, &b, true);
+    block(&a, &server, true);
+    let id = create(&a, "home", &server);
+    invite(&a, &id, &b).await;
+    let node = |r| matches!(r, Route::Relay { member: false, .. });
+    let took = connected(&a, &b, "转发", 40, node).await;
+    println!("批准后 {took:?} 经 TCP 和节点建立转发");
+    exchange(&mut a, &mut b, &id).await;
+}
+
 /// 禁止转发后，已有的转发立即关闭，并说明原因。
 #[tokio::test(flavor = "multi_thread")]
 async fn relaying_can_be_forbidden() {

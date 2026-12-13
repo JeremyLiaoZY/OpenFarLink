@@ -388,6 +388,7 @@ impl Node {
             Ok(id) => mux.socket_addr(id).map_or(0, |a| a.port()),
             Err(_) => 0,
         };
+        let tcp = tcp_listeners(&config, port).await;
 
         let store = config.store.clone();
         let saved = store.as_ref().map_or(Ok(Vec::new()), Store::networks)?;
@@ -455,6 +456,9 @@ impl Node {
         inner.restore_joins(joins);
         inner.spawn(dispatch_probes(inner.clone(), probes));
         inner.spawn(accept_loop(inner.clone()));
+        for listener in tcp {
+            inner.spawn(accept_tcp(inner.clone(), listener));
+        }
         inner.spawn(homes::supervise(inner.clone()));
         inner.spawn(join::run(inner.clone()));
         inner.spawn(announce::run(inner.clone()));
@@ -784,6 +788,61 @@ async fn dispatch_probes(inner: Arc<Inner>, mut probes: mpsc::Receiver<ProbeIn>)
         if let Some(tx) = target {
             let _ = tx.try_send(p);
         }
+    }
+}
+
+/// 同时连接的 TCP 通道上限。
+const MAX_TCP_LINKS: usize = 1024;
+
+/// 在与 UDP 相同的端口和设置的端口上监听 TCP（设计文档 6.8）。失败不影响启动。
+async fn tcp_listeners(config: &Config, port: u16) -> Vec<tokio::net::TcpListener> {
+    let mut ports = vec![port];
+    ports.extend(Some(config.settings.tcp_port).filter(|p| *p != 0 && *p != port));
+    let mut ips = vec![config.listen.ip()];
+    if config.ipv6 && config.listen.ip().is_unspecified() {
+        ips.push(Ipv6Addr::UNSPECIFIED.into());
+    }
+    let mut out = Vec::new();
+    for port in ports {
+        for ip in &ips {
+            let addr = SocketAddr::new(*ip, port);
+            let socket = match addr {
+                SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+                SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+            };
+            let bound = socket.and_then(|s| {
+                if addr.is_ipv6() {
+                    // 与 IPv4 分开监听
+                    socket2::SockRef::from(&s).set_only_v6(true)?;
+                }
+                s.bind(addr)?;
+                s.listen(128)
+            });
+            match bound {
+                Ok(l) => out.push(l),
+                Err(e) => tracing::info!("未能监听 TCP {addr}，封锁 UDP 的设备无法经此连接：{e}"),
+            }
+        }
+    }
+    out
+}
+
+async fn accept_tcp(inner: Arc<Inner>, listener: tokio::net::TcpListener) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_LINKS));
+    loop {
+        let Ok((tcp, from)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+        let mux = inner.transport.mux.clone();
+        inner.spawn(async move {
+            match ofl_transport::accept_stream(&mux, tcp, from).await {
+                Ok(mut link) => link.closed().await,
+                Err(e) => tracing::debug!("来自 {from} 的 TCP 连接无效：{e:#}"),
+            }
+            drop(slot);
+        });
     }
 }
 
