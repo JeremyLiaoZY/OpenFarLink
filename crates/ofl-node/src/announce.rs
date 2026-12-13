@@ -117,7 +117,7 @@ pub async fn run(inner: Arc<Inner>) {
 pub async fn resolve_seeds(inner: Arc<Inner>) {
     let mut settings = inner.settings.subscribe();
     loop {
-        let seeds = settings.borrow_and_update().seed_refs();
+        let seeds = settings.borrow_and_update().seed_refs(inner.config.builtin_seeds);
         for seed in seeds {
             let mut addrs = Vec::new();
             for a in &seed.addrs {
@@ -129,6 +129,9 @@ pub async fn resolve_seeds(inner: Arc<Inner>) {
                     },
                 }
             }
+            // 主备域名通常指向同一地址
+            addrs.sort();
+            addrs.dedup();
             if !addrs.is_empty() {
                 inner.directory.lock().unwrap().add_seed(&NodeRef { addrs, ..seed });
                 inner.directory_changed.notify_one();

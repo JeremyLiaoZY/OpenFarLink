@@ -87,6 +87,9 @@ pub struct RunArgs {
     /// 运行多少秒后公开自己是公共节点，用于测试
     #[arg(long, hide = true, default_value_t = 3600)]
     publish_after: u64,
+    /// 不使用程序预置的种子节点，用于测试
+    #[arg(long, hide = true)]
+    no_builtin_seeds: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -180,6 +183,7 @@ async fn start_node(
             settings: settings.clone(),
             allow_private: args.allow_private,
             publish_after: std::time::Duration::from_secs(args.publish_after),
+            builtin_seeds: !args.no_builtin_seeds,
             ..Config::new(device.clone(), key.clone())
         };
         match Node::start(config).await {

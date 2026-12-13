@@ -43,6 +43,7 @@ pub fn config(key: &SecretKey, settings: Settings) -> Config {
         ipv6: false,
         settings,
         allow_private: true,
+        builtin_seeds: false,
         ..Config::new(key.clone(), SecretKey::generate())
     }
 }

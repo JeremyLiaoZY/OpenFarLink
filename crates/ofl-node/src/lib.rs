@@ -88,6 +88,8 @@ pub struct Config {
     pub publish_after: Duration,
     /// 网络环境变化后，等待这么久再检查可达性。
     pub settle: Duration,
+    /// 使用程序预置的种子节点。测试中关闭，以免连接真实节点。
+    pub builtin_seeds: bool,
 }
 
 impl Config {
@@ -103,6 +105,7 @@ impl Config {
             allow_private: false,
             publish_after: Duration::from_secs(3600),
             settle: Duration::from_secs(5),
+            builtin_seeds: true,
         }
     }
 }

@@ -297,8 +297,8 @@ class Lab:
         args = ["--state-dir", self.path(name), "--socket", self.path(name + ".sock"), "--no-ipv6", "--no-dns-config"]
         args += ["--public-only", "--port", "7000"] if name in self.public else []
         args += self.args.get(name, [])
-        # 测试地址属于保留网段，需要显式允许
-        args += ["--allow-private"]
+        # 测试地址属于保留网段，需要显式允许；也不连接真实的种子节点
+        args += ["--allow-private", "--no-builtin-seeds"]
         log = open(self.path(name + ".log"), "a")
         env = os.environ | {"NO_COLOR": "1"}
         os.makedirs(self.path(name), exist_ok=True)

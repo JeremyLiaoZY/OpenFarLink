@@ -63,8 +63,19 @@ pub struct Settings {
     pub tcp_port: u16,
 }
 
-/// 程序预置的种子节点。首批节点确定后填写（设计文档第 15 节）。
-const BUILTIN_SEEDS: &[&str] = &[];
+/// 程序预置的种子节点，由项目方运行（设计文档 6.2）。
+///
+/// 只写域名，不写 IP：服务器换 IP 时改 DNS 即可。连接时核对节点 ID，劫持域名也无法冒充。
+const BUILTIN_SEEDS: &[&str] = &[
+    // 洛杉矶
+    "8faf2f2a82879ea47edd952abbbef3898ba9c19ea2ef9efd7d5a4001b5308ea3@la.seed.openfar.link:27272,la.seed.ofl.tapai.top:27272",
+    // 香港
+    "533725d78dd23f39b868e35048523b4f8cb3bf780e22ebb3434e26c776d6e3d0@hk.seed.openfar.link:27272,hk.seed.ofl.tapai.top:27272",
+    // 浙江义乌
+    "a6e5308f54814024d305ab7cdf53f4a80a2cab69d1187fd0652c2341a0d978dd@yw.seed.openfar.link:27272,yw.seed.ofl.tapai.top:27272",
+    // 浙江杭州
+    "2d92f9c359802265d5c3a9018e7fa775f39af729e35e3eaf3511305c57629d48@hz.seed.openfar.link:27272,hz.seed.ofl.tapai.top:27272",
+];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -105,9 +116,10 @@ impl Settings {
         self.nodes.iter().filter_map(|n| parse_node(n).ok()).collect()
     }
 
-    pub fn seed_refs(&self) -> Vec<NodeRef> {
+    pub fn seed_refs(&self, builtin: bool) -> Vec<NodeRef> {
         let own = self.seeds.iter().map(String::as_str);
-        own.chain(BUILTIN_SEEDS.iter().copied()).filter_map(|n| parse_node(n).ok()).collect()
+        let builtin = BUILTIN_SEEDS.iter().copied().filter(|_| builtin);
+        own.chain(builtin).filter_map(|n| parse_node(n).ok()).collect()
     }
 
     pub(crate) fn assist(&self, local_password: &str, allow_private: bool) -> ofl_assist::Config {
@@ -164,6 +176,17 @@ mod tests {
         }
         for bad in ["1.2.3.4:7000", "xx@1.2.3.4:1", &format!("{id}@1.2.3.4"), &format!("{id}@http://a:1")] {
             assert!(parse_node(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn builtin_seeds() {
+        let settings = Settings::default();
+        assert_eq!(settings.seed_refs(true).len(), BUILTIN_SEEDS.len());
+        assert!(settings.seed_refs(false).is_empty());
+        for seed in settings.seed_refs(true) {
+            assert_eq!(seed.addrs.len(), 2);
+            assert!(seed.addrs.iter().all(|a| a.ends_with(":27272")));
         }
     }
 }
