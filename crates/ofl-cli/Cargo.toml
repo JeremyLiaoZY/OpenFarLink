@@ -1,0 +1,22 @@
+[package]
+name = "ofl-cli"
+description = "OpenFarLink 命令行"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ofl-api.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "ofl"
+path = "src/main.rs"

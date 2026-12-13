@@ -1,0 +1,533 @@
+//! 命令行 `ofl`：管理本机的后台服务 `ofld`。
+
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::bail;
+use clap::{Parser, Subcommand};
+use ofl_api::{Member, Network, Request, Response, Status};
+
+#[derive(Parser)]
+#[command(name = "ofl", version, about = "OpenFarLink 命令行")]
+struct Cli {
+    /// 网络的名称或 ID，只加入了一个网络时可省略
+    #[arg(short, long, global = true)]
+    network: Option<String>,
+    /// 后台服务的管理接口
+    #[arg(long, global = true, hide = true)]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 显示网络、设备和连接情况
+    Status {
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+        /// 持续刷新
+        #[arg(short, long)]
+        watch: bool,
+    },
+    /// 创建网络，本机成为管理员
+    Create {
+        name: String,
+        /// 虚拟网段，例如 10.66.0.0/24。省略时随机选取
+        #[arg(long)]
+        range: Option<String>,
+    },
+    /// 生成邀请链接
+    Invite {
+        /// 预先授权：对方无需批准即可加入。持有链接的人都能使用，请妥善传递
+        #[arg(long)]
+        preauthorized: bool,
+        /// 有效小时数，默认普通邀请 24 小时，预授权 1 小时
+        #[arg(long)]
+        hours: Option<u64>,
+        /// 为对方指定设备名
+        #[arg(long, default_value = "")]
+        name: String,
+        /// 归属标签
+        #[arg(long, default_value = "")]
+        owner: String,
+        /// 指定虚拟 IP
+        #[arg(long)]
+        ip: Option<String>,
+    },
+    /// 作废一个尚未使用的邀请
+    RevokeInvite { invite: String },
+    /// 用邀请链接加入网络
+    Join {
+        link: String,
+        /// 不等待管理员批准
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// 取消尚未完成的加入申请
+    CancelJoin { network: String },
+    /// 退出网络
+    Leave { network: String },
+    /// 批准加入申请。批准前请与对方核对指纹
+    Approve {
+        /// 设备名、ID 或指纹
+        device: String,
+        /// 为设备改名
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 拒绝加入申请
+    Deny { device: String },
+    /// 管理成员设备
+    #[command(subcommand)]
+    Member(MemberCommand),
+    /// 管理管理员，需要恢复短语
+    #[command(subcommand)]
+    Admin(AdminCommand),
+    /// 管理协助节点
+    #[command(subcommand)]
+    Node(NodeCommand),
+    /// 修改网络策略
+    Policy {
+        /// 允许的转发：any、members（仅同网络设备）或 none
+        #[arg(long)]
+        relay: Option<String>,
+        /// 只使用网络自己的节点：on 或 off
+        #[arg(long, value_parser = parse_switch)]
+        own_nodes_only: Option<bool>,
+        /// 成员证书的有效天数
+        #[arg(long)]
+        cert_days: Option<u32>,
+    },
+    /// 显示恢复短语
+    Phrase,
+    /// 确认已备份恢复短语，并从本机删除
+    ConfirmBackup,
+    /// 显示本机设置
+    Settings,
+    /// 修改本机设置，例如 ofl set relay-members on
+    Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
+enum MemberCommand {
+    /// 移除设备，立即断开
+    Remove { device: String },
+    /// 修改设备
+    Set {
+        device: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        ip: Option<String>,
+    },
+    /// 恢复证书过期或已暂停的设备
+    Restore { device: String },
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// 任命管理员
+    Add { device: String },
+    /// 撤销管理员
+    Revoke {
+        device: String,
+        /// 对方设备已失窃或被控制，不再信任它签发过的内容
+        #[arg(long)]
+        compromised: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCommand {
+    /// 添加节点，格式为 <节点 ID>@<地址:端口>，有口令时在末尾加 #<口令>
+    Add {
+        node: String,
+        /// 只对本机有效，不写入网络策略
+        #[arg(long)]
+        local: bool,
+    },
+    /// 移除节点
+    Remove {
+        id: String,
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+fn parse_switch(s: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("应为 on 或 off".into()),
+    }
+}
+
+struct Client {
+    socket: PathBuf,
+}
+
+impl Client {
+    fn call(&self, request: &Request) -> anyhow::Result<Response> {
+        let advice = |e: &io::Error| match (e.kind(), cfg!(windows)) {
+            (io::ErrorKind::PermissionDenied, true) => "没有权限，请在以管理员身份运行的终端中执行",
+            (io::ErrorKind::PermissionDenied, false) => "没有权限，请使用 sudo 执行",
+            (io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused, _) => {
+                "后台服务没有运行，首次使用请以管理员身份运行 ofld install"
+            }
+            _ => "与后台服务的通信出错",
+        };
+        let response = ofl_api::call(&self.socket, request).map_err(|e| {
+            let advice = advice(&e);
+            anyhow::Error::new(e).context(advice)
+        })?;
+        match response {
+            Response::Error { message } => bail!(message),
+            r => Ok(r),
+        }
+    }
+
+    fn done(&self, request: Request, message: &str) -> anyhow::Result<()> {
+        self.call(&request)?;
+        println!("{message}");
+        Ok(())
+    }
+
+    fn status(&self) -> anyhow::Result<Status> {
+        match self.call(&Request::Status)? {
+            Response::Status(s) => Ok(*s),
+            _ => bail!("后台服务的回复不符合预期"),
+        }
+    }
+}
+
+/// 从标准输入读取，避免恢复短语留在命令历史中。
+fn read_phrase() -> anyhow::Result<String> {
+    eprint!("请输入该网络的 24 个恢复单词，以空格分隔：");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("没有输入恢复短语");
+    }
+    Ok(line.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("错误：{e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let client = Client { socket: cli.socket.unwrap_or_else(ofl_api::default_socket) };
+    let network = cli.network;
+    match cli.command {
+        Command::Status { json: true, .. } => {
+            println!("{}", serde_json::to_string_pretty(&client.status()?)?);
+            return Ok(());
+        }
+        Command::Status { watch, .. } => loop {
+            let status = client.status()?;
+            if watch {
+                print!("\x1b[2J\x1b[H");
+            }
+            print_status(&status);
+            if !watch {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        Command::Create { name, range } => {
+            let Response::Created { network, phrase } = client.call(&Request::Create { name, range })? else {
+                bail!("后台服务的回复不符合预期");
+            };
+            println!("网络已创建，ID 为 {network}");
+            print_phrase(&phrase);
+        }
+        Command::Invite { preauthorized, hours, name, owner, ip } => {
+            let request = Request::Invite { network, preauthorized, hours, name, owner, ipv4: ip };
+            let Response::Link { link } = client.call(&request)? else {
+                bail!("后台服务的回复不符合预期");
+            };
+            println!("{link}");
+            if preauthorized {
+                eprintln!("\n任何拿到此链接的人都能直接加入，请只通过可信的途径发送。只能使用一次。");
+            } else {
+                eprintln!("\n对方加入后，用 ofl status 查看申请，核对指纹后用 ofl approve 批准。");
+            }
+        }
+        Command::RevokeInvite { invite } => {
+            client.done(Request::RevokeInvite { network, invite }, "邀请已作废")?;
+        }
+        Command::Join { link, no_wait } => join(&client, link, no_wait)?,
+        Command::CancelJoin { network } => client.done(Request::CancelJoin { network }, "申请已取消")?,
+        Command::Leave { network } => client.done(Request::Leave { network }, "已退出网络")?,
+        Command::Approve { device, name } => {
+            client.done(Request::Approve { device, name }, "已批准，对方在线时会立即加入")?;
+        }
+        Command::Deny { device } => client.done(Request::Deny { device }, "已拒绝")?,
+        Command::Member(MemberCommand::Remove { device }) => {
+            let request = Request::Remove { network, device };
+            client.done(request, "已移除。在线设备会立即断开与它的连接，离线设备在上线后断开")?;
+        }
+        Command::Member(MemberCommand::Set { device, name, owner, ip }) => {
+            if name.is_none() && owner.is_none() && ip.is_none() {
+                bail!("请指定 --name、--owner 或 --ip");
+            }
+            client.done(Request::Update { network, device, name, owner, ipv4: ip }, "已修改")?;
+        }
+        Command::Member(MemberCommand::Restore { device }) => {
+            let request = Request::Update { network, device, name: None, owner: None, ipv4: None };
+            client.done(request, "已重新签发证书")?;
+        }
+        Command::Admin(AdminCommand::Add { device }) => {
+            let phrase = read_phrase()?;
+            client.done(Request::AdminAdd { network, device, phrase }, "已任命为管理员")?;
+        }
+        Command::Admin(AdminCommand::Revoke { device, compromised }) => {
+            let phrase = read_phrase()?;
+            client.done(Request::AdminRevoke { network, device, phrase, compromised }, "已撤销管理员")?;
+            if compromised {
+                println!(
+                    "由它签发证书的设备已暂停，请用 ofl status 检查，并逐一运行 ofl member restore 恢复\
+                     你认识的设备。\n网络策略沿用撤销前的内容，请检查其中的节点是否可信。"
+                );
+            }
+        }
+        Command::Node(NodeCommand::Add { node, local }) => {
+            client.done(Request::NodeAdd { network, node, local }, "已添加节点")?;
+        }
+        Command::Node(NodeCommand::Remove { id, local }) => {
+            client.done(Request::NodeRemove { network, id, local }, "已移除节点")?;
+        }
+        Command::Policy { relay, own_nodes_only, cert_days } => {
+            if relay.is_none() && own_nodes_only.is_none() && cert_days.is_none() {
+                bail!("请指定要修改的项目，见 ofl policy --help");
+            }
+            client.done(Request::Policy { network, relay, own_nodes_only, cert_days }, "网络策略已更新")?;
+        }
+        Command::Phrase => {
+            let Response::Phrase { phrase } = client.call(&Request::Phrase { network })? else {
+                bail!("后台服务的回复不符合预期");
+            };
+            print_phrase(&phrase);
+        }
+        Command::ConfirmBackup => {
+            println!("请对照你抄写的内容输入，以确认备份无误。之后本机不再保存恢复短语。");
+            let phrase = read_phrase()?;
+            let message = "备份已确认，恢复短语已从本机删除。\n\
+                           任命或撤销管理员时需要它，建议再任命一台设备为管理员，以防本机丢失";
+            client.done(Request::ConfirmBackup { network, phrase }, message)?;
+        }
+        Command::Settings => {
+            let Response::Settings { settings } = client.call(&Request::Settings)? else {
+                bail!("后台服务的回复不符合预期");
+            };
+            for (k, v) in settings.as_object().into_iter().flatten() {
+                let v = match v {
+                    serde_json::Value::Bool(b) => if *b { "on" } else { "off" }.to_string(),
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                println!("{:24}{v}", k.replace('_', "-"));
+            }
+        }
+        Command::Set { key, value } => {
+            client.done(Request::Set { key: key.clone(), value }, "设置已保存")?;
+            if key == "port" {
+                println!("端口在服务重启后生效");
+            }
+        }
+    }
+    notify_assist(&client)
+}
+
+/// 首次使用时说明默认会为陌生人协调连接（设计文档第 9 节）。告知之后才会开始提供。
+fn notify_assist(client: &Client) -> anyhow::Result<()> {
+    if !client.status()?.assist.notice_needed {
+        return Ok(());
+    }
+    println!(
+        "\n── 关于互助 ──\n\
+         本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，你的设备也以同样方式\n\
+         得到他人的帮助。\n\
+           · 只转达加密的连接信息，不转发任何人的上网流量\n\
+           · 最多占用 1 Mbps、每月 1 GB，可在 ofl settings 中调整\n\
+           · 本机的公网 IP 和端口会出现在公共节点名单中\n\
+         不希望提供时，运行：ofl set assist-strangers off"
+    );
+    client.call(&Request::Acknowledge)?;
+    Ok(())
+}
+
+fn print_phrase(phrase: &str) {
+    println!("\n恢复短语（24 个单词）：\n");
+    let words: Vec<_> = phrase.split(' ').collect();
+    for (i, row) in words.chunks(6).enumerate() {
+        let row: Vec<_> =
+            row.iter().enumerate().map(|(j, w)| format!("{:2}. {w:<9}", i * 6 + j + 1)).collect();
+        println!("  {}", row.join(" ").trim_end());
+    }
+    println!(
+        "\n请抄写在纸上并妥善保管，不要截图或存到网盘。\n\
+         · 丢失后无法找回，也无法再任命或撤销管理员\n\
+         · 拿到它的人可以控制整个网络\n\
+         抄写完成后，运行 ofl confirm-backup，从本机删除它。"
+    );
+}
+
+fn join(client: &Client, link: String, no_wait: bool) -> anyhow::Result<()> {
+    let Response::Joined { network, waiting, fingerprint } = client.call(&Request::Join { link })? else {
+        bail!("后台服务的回复不符合预期");
+    };
+    if !waiting {
+        println!("已加入网络，用 ofl status 查看连接情况");
+        return Ok(());
+    }
+    println!("已提交申请，等待管理员批准。请把本机指纹告诉管理员核对：\n\n  {fingerprint}\n");
+    if no_wait {
+        return Ok(());
+    }
+    println!("可按 Ctrl+C 退出等待，申请不会取消。");
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let status = client.status()?;
+        if status.networks.iter().any(|n| n.id == network && n.standing == "member") {
+            println!("已加入网络，用 ofl status 查看连接情况");
+            return Ok(());
+        }
+        match status.joins.iter().find(|j| j.network == network) {
+            Some(j) => {
+                if let Some(e) = &j.error {
+                    bail!("加入失败：{e}");
+                }
+            }
+            None => bail!("申请已取消"),
+        }
+    }
+}
+
+fn days_left(expires: u64) -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (expires as i64 - now as i64) / 86400
+}
+
+/// 中日韩文字占两列。
+fn pad(s: &str, width: usize) -> String {
+    let used: usize = s.chars().map(|c| if c as u32 >= 0x1100 { 2 } else { 1 }).sum();
+    format!("{s}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn print_member(m: &Member) {
+    let name = match (&m.name[..], &m.owner[..]) {
+        ("", _) => m.id[..8].to_string(),
+        (name, "") => name.to_string(),
+        (name, owner) => format!("{name}（{owner}）"),
+    };
+    let state = match (m.me, &m.standing[..], &m.path) {
+        (true, ..) => "本机".to_string(),
+        (_, "expired", _) => "证书已过期".into(),
+        (_, "suspended", _) => "已暂停，可用 ofl member restore 恢复".into(),
+        (_, _, Some(path)) => match m.rtt_ms {
+            Some(rtt) => format!("{path}，{rtt:.1} ms"),
+            None => path.clone(),
+        },
+        _ => "未连接".into(),
+    };
+    let role = if m.admin { "管理员" } else { "" };
+    let ip = m.ipv4.as_deref().unwrap_or("-");
+    println!("  {} {} {} {state}", pad(&name, 20), pad(ip, 15), pad(role, 6));
+    if let Some(reason) = m.reason.as_ref().filter(|_| !m.me) {
+        println!("  {}└ {reason}", " ".repeat(20));
+    }
+    if matches!(&m.standing[..], "member" | "provisional") && days_left(m.expires) < 30 {
+        println!("  {}└ 证书将在 {} 天后过期", " ".repeat(20), days_left(m.expires));
+    }
+}
+
+fn print_network(n: &Network) {
+    let interface = n.interface.as_deref().map(|i| format!("，网卡 {i}")).unwrap_or_default();
+    println!("\n网络 {}  {}（ID {}{interface}）", n.name, n.range, &n.id[..8]);
+    n.members.iter().for_each(print_member);
+    for r in &n.requests {
+        println!("  待批准：{}，指纹 {}", r.name, r.fingerprint);
+    }
+    for i in &n.invites {
+        let kind = if i.preauthorized { "预授权邀请" } else { "邀请" };
+        let contested = if i.contested { "，有多台设备使用，已停用" } else { "" };
+        println!("  有效的{kind} {}{contested}", &i.id[..8]);
+    }
+    if n.relay != "any" || n.own_nodes_only {
+        let relay = match &n.relay[..] {
+            "members" => "仅经同网络设备转发",
+            "none" => "禁止转发",
+            _ => "允许转发",
+        };
+        let nodes = if n.own_nodes_only { "，只使用自己的节点" } else { "" };
+        println!("  策略：{relay}{nodes}");
+    }
+}
+
+fn print_status(s: &Status) {
+    println!("本机 {}，指纹 {}", s.name, s.fingerprint);
+    if s.networks.is_empty() && s.joins.is_empty() {
+        println!("\n尚未加入网络。用 ofl create <名称> 创建，或用 ofl join <邀请链接> 加入");
+    }
+    s.networks.iter().for_each(print_network);
+    for j in &s.joins {
+        match &j.error {
+            None => println!("\n正在等待管理员批准加入“{}”", j.name),
+            Some(e) => println!("\n加入“{}”失败：{e}", j.name),
+        }
+    }
+    println!("\n协助节点");
+    if s.nodes.is_empty() {
+        println!("  尚未连接任何节点");
+    }
+    if s.assist.known_nodes > 0 {
+        println!("  已知公共节点 {} 个", s.assist.known_nodes);
+    }
+    for n in &s.nodes {
+        let kind = if n.member { "同网络设备" } else { "节点" };
+        let state = match (&n.error, n.relay) {
+            (Some(e), _) => format!("不可用：{e}"),
+            (None, true) => "已连接，可协调和转发".into(),
+            (None, false) => "已连接，可协调".into(),
+        };
+        println!("  {} {}  {state}", pad(kind, 10), &n.id[..8]);
+    }
+    let a = &s.assist;
+    let reachable = match a.reachable {
+        None => "尚未检查",
+        Some(true) => "可以",
+        Some(false) => "不可以",
+    };
+    println!("\n本机作为节点  ID {}，UDP 端口 {}，从公网访问：{reachable}", a.node, a.port);
+    if let Some(address) = &a.address {
+        println!("  公网地址 {address}");
+    }
+    let strangers = match (&a.paused, a.strangers_enabled) {
+        (_, false) => "已关闭".to_string(),
+        (Some(reason), true) => format!("已暂停（{reason}）"),
+        (None, true) => {
+            format!("{} 台，本月 {:.1} MB", a.strangers, a.month_bytes as f64 / 1e6)
+        }
+    };
+    println!("  为陌生人协调：{strangers}");
+    if a.trusted > 0 || a.relay_members {
+        let relay = if a.relay_members { "已开启" } else { "未开启" };
+        println!("  为自己人协调：{} 台，转发{relay}，{} 条转发中", a.trusted, a.relays);
+    }
+    if !s.notices.is_empty() {
+        println!("\n请注意");
+        s.notices.iter().for_each(|n| println!("  · {n}"));
+    }
+}

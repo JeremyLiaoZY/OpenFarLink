@@ -1,6 +1,6 @@
 [package]
 name = "ofl-identity"
-description = "OpenFarLink 设备密钥与身份"
+description = "OpenFarLink 密钥、成员记录、邀请与端到端加密"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bip39.workspace = true
+data-encoding.workspace = true
+hpke.workspace = true
+prost.workspace = true
 ring.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+fastrand.workspace = true
+proptest.workspace = true

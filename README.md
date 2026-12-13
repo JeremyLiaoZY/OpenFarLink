@@ -2,7 +2,7 @@
 
 把分布在各地的个人设备连成一个虚拟局域网。节点对等，没有账号，也没有必须依赖的中心服务器。
 
-> **当前状态：早期开发，不可用于生产。** 直连、转发和虚拟网卡已在模拟网络中跑通，并在一组真实网络中完成了直连测试。身份管理、邀请和协调内容加密还没有实现。
+> **当前状态：早期开发，不可用于生产。** 创建网络、邀请设备、直连、转发和公共节点互助均已实现，并通过了模拟网络测试，真实网络的测试还很有限。代码尚未经过安全审计，协议和数据格式可能变化。
 
 *OpenFarLink is a peer-to-peer virtual LAN for personal devices, written in Rust and built on QUIC. It is in early development and has no usable release yet. Documentation is currently in Chinese.*
 
@@ -23,13 +23,39 @@
 
 ## 构建
 
-需要 Rust 1.89 以上和 C 编译器。
+需要 Rust 1.91 以上和 C 编译器。
 
 ```text
-cargo build --release -p ofl-node
+cargo build --release -p ofl-daemon -p ofl-cli
 ```
 
-生成的节点程序为 `target/release/ofld`，用法见 `ofld run --help`。
+在 `target/release` 中生成后台服务 `ofld` 和命令行 `ofl`。
+
+## 使用
+
+以下命令需要管理员权限。先在每台设备上安装服务：
+
+```text
+ofld install
+```
+
+在第一台设备上创建网络并生成邀请：
+
+```text
+ofl create home
+ofl invite
+```
+
+在另一台设备上加入，然后回到第一台核对指纹并批准：
+
+```text
+ofl join "<邀请链接>"
+ofl approve <指纹>
+```
+
+用 `ofl status` 查看虚拟 IP 和连接情况。
+
+目前还没有预置的公共节点，**至少需要一台有公网 IP 的机器作为节点**，设置方法见[测试指南](docs/TESTING.md#真实网络)。
 
 ## 路线图
 

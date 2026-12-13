@@ -185,7 +185,7 @@ impl Paths {
             .list()
             .into_iter()
             .min_by_key(|(id, route, rtt, active)| {
-                (self.stalled(*id), route.is_relay(), if *active { rtt.mul_f32(0.8) } else { *rtt })
+                (self.stalled(*id), route.rank(), if *active { rtt.mul_f32(0.8) } else { *rtt })
             })
             .map(|p| p.0);
         for (id, route, _, active) in self.list() {
@@ -219,7 +219,7 @@ impl Paths {
     /// 仅客户端可用。先作为备用路径加入，验证通过后再参与选择。
     pub async fn add(&self, route: Route) -> anyhow::Result<()> {
         let conn = self.conn.upgrade().ok_or_else(|| anyhow!("连接已关闭"))?;
-        let virt = self.mux.virt(route).ok_or_else(|| anyhow!("地址表已满"))?;
+        let virt = self.mux.virt(route);
         let open = async {
             loop {
                 match conn.open_path_ensure(virt, PathStatus::Backup).await {
@@ -237,6 +237,21 @@ impl Paths {
         self.live.lock().unwrap().insert(path.id());
         self.select();
         Ok(())
+    }
+
+    /// 关闭不再允许使用的路径，例如网络策略禁止转发后。
+    pub fn retain(&self, allowed: impl Fn(&Route) -> bool) {
+        let Some(conn) = self.conn.upgrade() else { return };
+        let (keep, drop): (Vec<_>, Vec<_>) = self.list().into_iter().partition(|p| allowed(&p.1));
+        if keep.is_empty() && !drop.is_empty() {
+            conn.close(0u32.into(), b"path not allowed");
+            return;
+        }
+        for (id, ..) in drop {
+            if let Some(path) = conn.path(id) {
+                let _ = path.close();
+            }
+        }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {

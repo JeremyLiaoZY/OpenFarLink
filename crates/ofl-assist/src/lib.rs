@@ -1,87 +1,252 @@
-//! 为其他设备提供的协助：转交协调消息、地址探测、转发密文（设计文档 6.4、6.9）。
+//! 为其他设备提供的协助：转交协调消息、地址探测、信箱、转发密文、可达性检查
+//! （设计文档 6.4、6.9 和第 9 节）。
 //!
-//! 本 crate 处理来自陌生人的数据，不接触设备私钥和网络记录。
+//! 本 crate 处理来自陌生人的数据，不接触设备私钥和网络记录。日志不记录来访者的 IP 和标识。
+
+mod limit;
+mod mailbox;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
-use noq::Connection;
-use ofl_identity::PublicKey;
+use bytes::{Bytes, BytesMut};
+use noq::{Connection, RecvStream, SendStream};
+use ofl_discovery::{Directory, NodeInfo};
+use ofl_identity::{SecretKey, random};
 use ofl_proto::{
-    DATAGRAM_RELAY,
+    ALPN_NODE, DATAGRAM_RELAY_IN, DATAGRAM_RELAY_OUT,
     message::{
-        Event, IntroduceFailed, Introduced, Registered, RelayReady, RelayRefused, Request, array, event,
-        request,
+        self, Announced, Event, IntroduceFailed, Introduced, MAX_MAILBOXES, MAX_PAYLOAD, MAX_TOKENS, Mail,
+        Nodes, Registered, RelayReady, RelayRefused, Request, array, event, request,
     },
     probe::{self, Kind, Probe, ProbeKey, SessionId},
 };
-use ofl_transport::{MAX_RELAYED, Mux, ProbeIn, peer_key, recv_message, send_message};
-use ring::rand::{SecureRandom, SystemRandom};
+use ofl_transport::{MAX_RELAYED, ProbeIn, Route, Transport, recv_message, remote_route, send_message};
+use prost::Message as _;
 use tokio::sync::mpsc;
 
-type Ticket = [u8; 16];
+pub use crate::limit::Usage;
+use crate::{
+    limit::Bucket,
+    mailbox::{Address, Mailboxes},
+};
 
-#[derive(Debug, Clone)]
+type Ticket = [u8; 16];
+type Token = [u8; 32];
+type ClientId = u64;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// 同时协助的设备数上限。
-    pub max_clients: usize,
-    /// 是否转发。默认关闭，需设备主人主动开启。
+    /// 为陌生人协调。
+    pub strangers: bool,
+    /// 出示口令的设备视为自己人，不受陌生人限额约束。空表示不接受口令。
+    pub password: String,
+    /// 本机为自己登记时使用的口令，每次启动随机生成。
+    pub local_password: String,
+    /// 为自己人转发：同网络设备，以及出示口令的设备。默认关闭，需设备主人主动开启。
     pub relay: bool,
+    /// 同时服务的陌生人上限，以及其中来自同一 IP 的上限。
+    pub max_strangers: usize,
+    pub max_per_ip: usize,
+    /// 陌生人协调流量的总速率（字节每秒）和每月上限（字节）。
+    pub stranger_rate: f64,
+    pub stranger_monthly: u64,
     pub max_relays: usize,
-    /// 第二个观测端口。0 表示没有。
-    pub observe_port: u16,
+    /// 允许检查私有地址的可达性。仅用于测试。
+    pub allow_private: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { max_clients: 256, relay: false, max_relays: 64, observe_port: 0 }
+        Self {
+            strangers: false,
+            password: String::new(),
+            local_password: String::new(),
+            relay: false,
+            max_strangers: 256,
+            max_per_ip: 16,
+            stranger_rate: 125_000.0,
+            stranger_monthly: 1_000_000_000,
+            max_relays: 256,
+            allow_private: false,
+        }
     }
 }
 
-struct Client {
-    stable_id: usize,
-    events: mpsc::Sender<Event>,
+/// 服务对象与本机的关系。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    Member,
+    Password,
+    Stranger,
 }
 
+struct Client {
+    events: mpsc::Sender<Event>,
+    trust: Trust,
+    ip: Option<IpAddr>,
+    tokens: Vec<Token>,
+    mailboxes: HashSet<Address>,
+    requests: Bucket,
+    announces: Bucket,
+}
+
+/// 同一标识允许多个登记，请求会转交给所有登记者，防止恶意抢占。
+const MAX_PER_TOKEN: usize = 4;
 /// 单个设备未配对的票据数量上限。
-const MAX_PENDING_TICKETS: usize = 16;
-const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_PENDING_TICKETS: usize = 64;
+const TICKET_TTL: Duration = Duration::from_secs(30);
+const EVENT_QUEUE: usize = 256;
+/// 同时进行的可达性检查数量。
+const MAX_CHECKS: usize = 8;
 
 struct Pending {
-    owner: PublicKey,
+    owner: ClientId,
     conn: Connection,
     events: mpsc::Sender<Event>,
     since: Instant,
 }
 
-#[derive(Default)]
 struct State {
-    clients: HashMap<PublicKey, Client>,
+    config: Config,
+    clients: HashMap<ClientId, Client>,
+    tokens: HashMap<Token, Vec<ClientId>>,
     observers: HashMap<SessionId, ProbeKey>,
+    mail: Mailboxes,
     pending: HashMap<Ticket, Pending>,
     /// 通道号到两端连接。
     channels: HashMap<u32, [Connection; 2]>,
+    traffic: Bucket,
+    usage: Usage,
+}
+
+/// 对外显示的运行情况，只有汇总数量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub strangers: usize,
+    pub trusted: usize,
+    pub relays: usize,
+    pub month_bytes: u64,
 }
 
 pub struct Assist {
-    mux: Arc<Mux>,
-    config: Config,
+    transport: Transport,
+    directory: Arc<Mutex<Directory>>,
+    /// 第二个观测端口。0 表示没有。
+    observe_port: u16,
     state: Mutex<State>,
+    checks: tokio::sync::Semaphore,
 }
 
-fn random<const N: usize>() -> [u8; N] {
-    let mut out = [0; N];
-    SystemRandom::new().fill(&mut out).expect("系统随机数不可用");
-    out
+/// 服务可能随时被中止，因此在析构时清理对方留下的内容。
+struct Served<'a> {
+    assist: &'a Assist,
+    id: ClientId,
+    session: SessionId,
+    conn: Connection,
+    member: bool,
+}
+
+impl Drop for Served<'_> {
+    fn drop(&mut self) {
+        let mut s = self.assist.state.lock().unwrap();
+        s.remove_client(self.id);
+        s.observers.remove(&self.session);
+        s.pending.retain(|_, p| p.conn.stable_id() != self.conn.stable_id());
+        s.channels.retain(|_, ends| ends.iter().all(|c| c.stable_id() != self.conn.stable_id()));
+        drop(s);
+        if !self.member {
+            self.conn.close(0u32.into(), b"done");
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// 比较口令，用时与内容无关。
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || shared)
+        }
+        IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    }
 }
 
 impl Assist {
-    pub fn new(mux: Arc<Mux>, config: Config) -> Arc<Self> {
-        Arc::new(Self { mux, config, state: Mutex::default() })
+    pub fn new(
+        transport: Transport,
+        directory: Arc<Mutex<Directory>>,
+        observe_port: u16,
+        config: Config,
+        usage: Usage,
+    ) -> Arc<Self> {
+        let now = Instant::now();
+        let state = State {
+            traffic: Bucket::new(config.stranger_rate, config.stranger_rate * 4.0, now),
+            config,
+            clients: HashMap::new(),
+            tokens: HashMap::new(),
+            observers: HashMap::new(),
+            mail: Mailboxes::default(),
+            pending: HashMap::new(),
+            channels: HashMap::new(),
+            usage,
+        };
+        Arc::new(Self {
+            transport,
+            directory,
+            observe_port,
+            state: Mutex::new(state),
+            checks: tokio::sync::Semaphore::new(MAX_CHECKS),
+        })
+    }
+
+    /// 运行中修改设置。关闭某项能力时，立即断开受影响的陌生人和转发通道。
+    pub fn configure(&self, change: impl FnOnce(&mut Config)) {
+        let mut s = self.state.lock().unwrap();
+        change(&mut s.config);
+        s.traffic = Bucket::new(s.config.stranger_rate, s.config.stranger_rate * 4.0, Instant::now());
+        if !s.config.strangers {
+            let gone: Vec<_> =
+                s.clients.iter().filter(|(_, c)| c.trust == Trust::Stranger).map(|(id, _)| *id).collect();
+            gone.into_iter().for_each(|id| s.remove_client(id));
+        }
+        if !s.config.relay {
+            s.channels.clear();
+            s.pending.clear();
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.state.lock().unwrap().config.clone()
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.state.lock().unwrap().usage
+    }
+
+    pub fn stats(&self) -> Stats {
+        let s = self.state.lock().unwrap();
+        let strangers = s.clients.values().filter(|c| c.trust == Trust::Stranger).count();
+        Stats {
+            strangers,
+            trusted: s.clients.len() - strangers,
+            relays: s.channels.len(),
+            month_bytes: s.usage.bytes,
+        }
     }
 
     /// 处理地址查询。返回是否为发给本服务的包。
@@ -92,171 +257,390 @@ impl Assist {
             && req.kind == Kind::Observe
         {
             let reply = Probe { kind: Kind::Observed, session, txn: req.txn, addr: Some(p.from) };
-            let _ = self.mux.send_probe(p.sock, p.from, &reply.encode(&key));
+            let _ = self.transport.mux.send_probe(p.sock, p.from, &reply.encode(&key));
         }
         true
     }
 
-    /// 服务一台设备，直到连接关闭。
+    /// 服务一台经节点协议连接的设备，直到连接关闭。
     pub async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
-        let id = peer_key(&conn).context("对方没有出示公钥")?;
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let first: Request = recv_message(&mut recv).await?;
-        if !matches!(first.kind, Some(request::Kind::Register(_))) {
-            bail!("首条消息必须是登记");
+        let streams = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await;
+        let (send, recv) = streams.context("对方没有登记")??;
+        let relaying = async {
+            while let Ok(data) = conn.read_datagram().await {
+                self.forward(&conn, data);
+            }
+        };
+        tokio::select! {
+            r = self.serve_stream(conn.clone(), send, recv, false) => r,
+            _ = relaying => Ok(()),
         }
+    }
+
+    /// 在一条流上提供服务。`member` 表示对方是已验证的同网络设备。
+    /// 该连接上的转发数据报由调用方交给 [`Assist::forward`]。
+    pub async fn serve_stream(
+        self: &Arc<Self>,
+        conn: Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        member: bool,
+    ) -> anyhow::Result<()> {
+        let first = tokio::time::timeout(Duration::from_secs(10), recv_message::<Request>(&mut recv));
+        let Some(request::Kind::Register(register)) = first.await.context("对方没有登记")??.kind else {
+            bail!("首条消息必须是登记");
+        };
+        let observed = match remote_route(&self.transport.mux, &conn) {
+            Some(Route::Direct { addr, .. }) => Some(addr),
+            _ => None,
+        };
+        let (events, mut outbox) = mpsc::channel(EVENT_QUEUE);
+        let id = match self.admit(&register, member, observed.map(|a| a.ip()), events.clone()) {
+            Ok(id) => id,
+            Err(reason) => {
+                conn.close(1u32.into(), reason.as_bytes());
+                bail!("拒绝服务：{reason}");
+            }
+        };
         let session: SessionId = random();
         let key: ProbeKey = random();
-        let (events, mut outbox) = mpsc::channel(64);
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.clients.len() >= self.config.max_clients && !state.clients.contains_key(&id) {
-                conn.close(1u32.into(), b"busy");
-                bail!("设备数已达上限");
-            }
-            // 同一设备重新连接时，新连接取代旧连接
-            state.clients.insert(id, Client { stable_id: conn.stable_id(), events: events.clone() });
-            state.observers.insert(session, key);
-        }
-        tracing::info!("设备 {id:?} 已登记");
-
-        let observed = match ofl_transport::remote_route(&self.mux, &conn) {
-            Some(ofl_transport::Route::Direct { addr, .. }) => addr.to_string(),
-            _ => String::new(),
+        let _served = Served { assist: self, id, session, conn: conn.clone(), member };
+        let relay = {
+            let mut s = self.state.lock().unwrap();
+            s.observers.insert(session, key);
+            s.config.relay && s.clients.get(&id).is_some_and(|c| c.trust != Trust::Stranger)
         };
         let registered = Registered {
-            observed,
+            observed: observed.map(|a| a.to_string()).unwrap_or_default(),
             observe_session: session.to_vec(),
             observe_key: key.to_vec(),
-            observe_port: self.config.observe_port.into(),
-            relay: self.config.relay,
+            observe_port: self.observe_port.into(),
+            relay,
+            version: message::VERSION,
         };
-        let requests = async {
+        let writing = async {
             send_message(&mut send, &Event::from(event::Kind::Registered(registered))).await?;
+            // 被移出服务对象时，发送端全部消失，循环随之结束
             while let Some(event) = outbox.recv().await {
                 send_message(&mut send, &event).await?;
             }
             anyhow::Ok(())
         };
+        drop(events);
         let reading = async {
             loop {
                 let req: Request = recv_message(&mut recv).await?;
-                self.on_request(id, &conn, &events, req).await?;
+                let size = req.encoded_len();
+                if let Some(kind) = req.kind {
+                    self.on_request(id, &conn, observed, kind, size)?;
+                }
             }
             #[allow(unreachable_code)]
             anyhow::Ok(())
         };
-        let relaying = async {
-            while let Ok(data) = conn.read_datagram().await {
-                self.forward(&conn, data);
-            }
-            anyhow::Ok(())
-        };
         let result = tokio::select! {
-            r = requests => r,
+            r = writing => r,
             r = reading => r,
-            r = relaying => r,
         };
-
-        let mut state = self.state.lock().unwrap();
-        if state.clients.get(&id).is_some_and(|c| c.stable_id == conn.stable_id()) {
-            state.clients.remove(&id);
-        }
-        state.observers.remove(&session);
-        state.pending.retain(|_, p| p.conn.stable_id() != conn.stable_id());
-        state.channels.retain(|_, ends| ends.iter().all(|c| c.stable_id() != conn.stable_id()));
-        tracing::info!("设备 {id:?} 已离开");
         if conn.close_reason().is_some() { Ok(()) } else { result }
     }
 
-    async fn on_request(
+    fn admit(
         &self,
-        id: PublicKey,
+        register: &message::Register,
+        member: bool,
+        ip: Option<IpAddr>,
+        events: mpsc::Sender<Event>,
+    ) -> Result<ClientId, &'static str> {
+        let now = Instant::now();
+        let mut s = self.state.lock().unwrap();
+        let matches = |p: &str| !p.is_empty() && same(p, &register.password);
+        let known = matches(&s.config.password) || matches(&s.config.local_password);
+        let trust = match () {
+            _ if member => Trust::Member,
+            _ if known => Trust::Password,
+            _ if s.config.strangers => Trust::Stranger,
+            _ if register.password.is_empty() => return Err("password required"),
+            _ => return Err("wrong password"),
+        };
+        if trust == Trust::Stranger {
+            let strangers = || s.clients.values().filter(|c| c.trust == Trust::Stranger);
+            if strangers().count() >= s.config.max_strangers || s.usage.bytes >= s.config.stranger_monthly {
+                return Err("busy");
+            }
+            if ip.is_some() && strangers().filter(|c| c.ip == ip).count() >= s.config.max_per_ip {
+                return Err("too many connections");
+            }
+        }
+        let id = loop {
+            // 编号会告诉对方，因此随机生成，避免泄露设备数量
+            let id = u64::from_be_bytes(random());
+            if id != 0 && !s.clients.contains_key(&id) {
+                break id;
+            }
+        };
+        let client = Client {
+            events,
+            trust,
+            ip,
+            tokens: Vec::new(),
+            mailboxes: HashSet::new(),
+            requests: Bucket::new(20.0, 100.0, now),
+            announces: Bucket::new(1.0 / 60.0, 3.0, now),
+        };
+        s.clients.insert(id, client);
+        s.set_tokens(id, &register.tokens);
+        Ok(id)
+    }
+
+    /// 返回错误时断开该设备。
+    fn on_request(
+        self: &Arc<Self>,
+        id: ClientId,
         conn: &Connection,
-        events: &mpsc::Sender<Event>,
-        req: Request,
+        observed: Option<SocketAddr>,
+        req: request::Kind,
+        size: usize,
     ) -> anyhow::Result<()> {
-        match req.kind {
-            Some(request::Kind::Introduce(m)) => {
-                let to = PublicKey::from_bytes(array(&m.to, "to")?);
-                let target = self.state.lock().unwrap().clients.get(&to).map(|c| c.events.clone());
-                let event =
-                    event::Kind::Introduced(Introduced { from: id.as_bytes().to_vec(), payload: m.payload });
-                // 对方处理不过来时视为失败，由请求方重试
-                if !target.is_some_and(|t| t.try_send(event.into()).is_ok()) {
-                    events.send(event::Kind::IntroduceFailed(IntroduceFailed { to: m.to }).into()).await?;
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap();
+        let s = &mut *guard;
+        let Some(client) = s.clients.get_mut(&id) else { bail!("已停止为其服务") };
+        if !client.requests.take(1.0, now) {
+            // 重要的请求会重发，直接丢弃即可
+            return Ok(());
+        }
+        if client.trust == Trust::Stranger {
+            if !s.traffic.take(size as f64, now) {
+                return Ok(());
+            }
+            s.usage.add(size as u64, now_unix());
+            if s.usage.bytes > s.config.stranger_monthly {
+                bail!("陌生人流量已达本月上限");
+            }
+        }
+        match req {
+            request::Kind::Register(m) => s.set_tokens(id, &m.tokens),
+            request::Kind::Introduce(m) => {
+                if m.payload.len() > MAX_PAYLOAD {
+                    bail!("协调内容过长");
+                }
+                let request_id = m.id;
+                if !s.introduce(id, m) {
+                    s.notify(id, event::Kind::IntroduceFailed(IntroduceFailed { id: request_id }));
                 }
             }
-            Some(request::Kind::RelayOpen(m)) => {
-                let ticket: Ticket = array(&m.ticket, "ticket")?;
-                for (to, event) in self.open_relay(id, conn, events, ticket) {
-                    let _ = to.try_send(event.into());
+            request::Kind::RelayOpen(m) => s.open_relay(id, conn, array(&m.ticket, "ticket")?),
+            request::Kind::MailPut(m) => {
+                let address: Address = array(&m.address, "address")?;
+                if s.mail.put(address, &m.data, now) {
+                    let watching: Vec<_> = s
+                        .clients
+                        .iter()
+                        .filter(|(_, c)| c.mailboxes.contains(&address))
+                        .map(|c| *c.0)
+                        .collect();
+                    for w in watching {
+                        s.notify(w, event::Kind::Mail(m.clone()));
+                    }
                 }
             }
-            Some(request::Kind::Register(_)) | None => {}
+            request::Kind::MailWatch(m) => {
+                let wanted: HashSet<Address> =
+                    m.addresses.iter().filter_map(|a| a[..].try_into().ok()).take(MAX_MAILBOXES).collect();
+                for address in &wanted {
+                    for data in s.mail.get(address, now) {
+                        s.notify(id, event::Kind::Mail(Mail { address: address.to_vec(), data }));
+                    }
+                }
+                if let Some(c) = s.clients.get_mut(&id) {
+                    c.mailboxes = wanted;
+                }
+            }
+            request::Kind::Announce(m) => {
+                if client.announces.take(1.0, now) {
+                    let allow_private = s.config.allow_private;
+                    drop(guard);
+                    tokio::spawn(self.clone().check(id, observed, m, allow_private));
+                }
+            }
+            request::Kind::ListNodes(_) => {
+                let infos = self.directory.lock().unwrap().recommend(now_unix());
+                s.notify(id, event::Kind::Nodes(Nodes { infos }));
+            }
         }
         Ok(())
     }
 
-    fn open_relay(
-        &self,
-        id: PublicKey,
-        conn: &Connection,
-        events: &mpsc::Sender<Event>,
-        ticket: Ticket,
-    ) -> Vec<(mpsc::Sender<Event>, event::Kind)> {
-        let refused =
-            || vec![(events.clone(), event::Kind::RelayRefused(RelayRefused { ticket: ticket.to_vec() }))];
-        let mut state = self.state.lock().unwrap();
-        state.pending.retain(|_, p| p.since.elapsed() < TICKET_TTL);
-        if !self.config.relay || state.channels.len() >= self.config.max_relays {
-            return refused();
+    /// 从全新的端口回连，确认对方公网可达。目标只能是对方当前的来源 IP，不能用来攻击第三方。
+    async fn check(
+        self: Arc<Self>,
+        id: ClientId,
+        observed: Option<SocketAddr>,
+        m: message::Announce,
+        allow_private: bool,
+    ) {
+        let reachable = async {
+            let _permit = self.checks.try_acquire().ok()?;
+            let from = observed?.ip().to_canonical();
+            let (node, info) = NodeInfo::open(&m.info, now_unix())?;
+            let target = info.addrs().into_iter().find(|a| a.ip().to_canonical() == from)?;
+            if !allow_private && !is_public(target.ip()) {
+                return None;
+            }
+            let any: IpAddr =
+                if target.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+            let sock = self.transport.mux.add_socket(SocketAddr::new(any, 0)).ok()?;
+            let route = Route::Direct { sock, addr: target };
+            let result = self.transport.connect(&SecretKey::generate(), route, node, ALPN_NODE).await;
+            if let Ok(conn) = &result {
+                conn.close(0u32.into(), b"checked");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            self.transport.mux.remove_sockets(&HashSet::from([sock]));
+            result.ok().map(|_| node)
         }
-        match state.pending.remove(&ticket) {
-            // 同一设备重复出示，继续等待另一方
-            Some(p) if p.owner == id => {
-                state.pending.insert(ticket, Pending { conn: conn.clone(), events: events.clone(), ..p });
-                Vec::new()
-            }
-            Some(p) => {
-                // 随机编号：节点重启后，旧编号不会指向新通道
-                let channel = loop {
-                    let n = u32::from_be_bytes(random());
-                    if !state.channels.contains_key(&n) {
-                        break n;
-                    }
-                };
-                state.channels.insert(channel, [p.conn, conn.clone()]);
-                tracing::info!("开始转发：{:?} ↔ {id:?}，通道 {channel}", p.owner);
-                let ready = event::Kind::RelayReady(RelayReady { ticket: ticket.to_vec(), channel });
-                vec![(p.events, ready.clone()), (events.clone(), ready)]
-            }
-            None if state.pending.values().filter(|p| p.owner == id).count() >= MAX_PENDING_TICKETS => {
-                refused()
-            }
-            None => {
-                let (conn, events, since) = (conn.clone(), events.clone(), Instant::now());
-                state.pending.insert(ticket, Pending { owner: id, conn, events, since });
-                Vec::new()
-            }
+        .await;
+        if let Some(node) = reachable
+            && m.publish
+        {
+            let mut d = self.directory.lock().unwrap();
+            // 来源记为节点自己：它已由本机亲自确认
+            d.offer(&m.info, node, now_unix());
+            d.confirm(&node);
         }
+        let reachable = reachable.is_some();
+        self.state.lock().unwrap().notify(id, event::Kind::Announced(Announced { reachable }));
     }
 
     /// 原样转给通道的另一端。只有通道两端的设备能使用该通道。
-    fn forward(&self, from: &Connection, data: bytes::Bytes) {
-        if data.len() < 5 || data.len() > MAX_RELAYED || data[0] != DATAGRAM_RELAY {
+    pub fn forward(&self, from: &Connection, data: Bytes) {
+        if data.len() < 5 || data.len() > MAX_RELAYED || data[0] != DATAGRAM_RELAY_OUT {
             return;
         }
         let channel = u32::from_be_bytes(data[1..5].try_into().unwrap());
         let to = {
-            let state = self.state.lock().unwrap();
-            let Some([a, b]) = state.channels.get(&channel) else { return };
+            let s = self.state.lock().unwrap();
+            let Some([a, b]) = s.channels.get(&channel) else { return };
             match from.stable_id() {
                 id if id == a.stable_id() => b.clone(),
                 id if id == b.stable_id() => a.clone(),
                 _ => return,
             }
         };
-        let _ = to.send_datagram(data);
+        let mut data = data.try_into_mut().unwrap_or_else(|d| BytesMut::from(&d[..]));
+        data[0] = DATAGRAM_RELAY_IN;
+        let _ = to.send_datagram(data.freeze());
+    }
+}
+
+impl State {
+    fn remove_client(&mut self, id: ClientId) {
+        self.set_tokens(id, &[]);
+        self.clients.remove(&id);
+    }
+
+    fn set_tokens(&mut self, id: ClientId, tokens: &[Vec<u8>]) {
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        for t in client.tokens.drain(..) {
+            if let Some(list) = self.tokens.get_mut(&t) {
+                list.retain(|c| *c != id);
+                if list.is_empty() {
+                    self.tokens.remove(&t);
+                }
+            }
+        }
+        for t in tokens.iter().filter_map(|t| Token::try_from(&t[..]).ok()).take(MAX_TOKENS) {
+            let list = self.tokens.entry(t).or_default();
+            if list.contains(&id) {
+                continue;
+            }
+            // 已满时顶替最早的登记：真正的设备会定期重新登记
+            if list.len() >= MAX_PER_TOKEN {
+                list.remove(0);
+            }
+            list.push(id);
+            client.tokens.push(t);
+        }
+    }
+
+    /// 处理不过来时丢弃，由对方重试。
+    fn notify(&mut self, id: ClientId, event: event::Kind) -> bool {
+        let event = Event::from(event);
+        let size = event.encoded_len();
+        let Some(c) = self.clients.get(&id) else { return false };
+        if c.trust == Trust::Stranger {
+            if !self.traffic.take(size as f64, Instant::now()) {
+                return false;
+            }
+            self.usage.add(size as u64, now_unix());
+        }
+        c.events.try_send(event).is_ok()
+    }
+
+    /// 返回是否至少转交给了一台设备。
+    fn introduce(&mut self, from: ClientId, m: message::Introduce) -> bool {
+        let targets: Vec<ClientId> = if m.reply_to != 0 {
+            vec![m.reply_to]
+        } else {
+            let mut t: Vec<_> =
+                m.to.iter()
+                    .take(MAX_TOKENS)
+                    .filter_map(|t| self.tokens.get(&Token::try_from(&t[..]).ok()?))
+                    .flatten()
+                    .copied()
+                    .filter(|id| *id != from)
+                    .collect();
+            t.sort_unstable();
+            t.dedup();
+            t
+        };
+        let mut delivered = false;
+        for to in targets {
+            let event = event::Kind::Introduced(Introduced { from, payload: m.payload.clone() });
+            delivered |= self.notify(to, event);
+        }
+        delivered
+    }
+
+    fn open_relay(&mut self, id: ClientId, conn: &Connection, ticket: Ticket) {
+        let refuse = event::Kind::RelayRefused(RelayRefused { ticket: ticket.to_vec() });
+        self.pending.retain(|_, p| p.since.elapsed() < TICKET_TTL);
+        let Some(client) = self.clients.get(&id) else { return };
+        let events = client.events.clone();
+        if !self.config.relay
+            || client.trust == Trust::Stranger
+            || self.channels.len() >= self.config.max_relays
+        {
+            self.notify(id, refuse);
+            return;
+        }
+        match self.pending.remove(&ticket) {
+            // 同一设备重复出示，继续等待另一方
+            Some(p) if p.owner == id => {
+                self.pending.insert(ticket, p);
+            }
+            Some(p) => {
+                // 随机编号：转发者重启后，旧编号不会指向新通道
+                let channel = loop {
+                    let n = u32::from_be_bytes(random());
+                    if !self.channels.contains_key(&n) {
+                        break n;
+                    }
+                };
+                self.channels.insert(channel, [p.conn, conn.clone()]);
+                tracing::debug!("开始转发，当前 {} 条通道", self.channels.len());
+                let ready = event::Kind::RelayReady(RelayReady { ticket: ticket.to_vec(), channel });
+                let _ = p.events.try_send(ready.clone().into());
+                let _ = events.try_send(ready.into());
+            }
+            None if self.pending.values().filter(|p| p.owner == id).count() >= MAX_PENDING_TICKETS => {
+                self.notify(id, refuse);
+            }
+            None => {
+                let pending = Pending { owner: id, conn: conn.clone(), events, since: Instant::now() };
+                self.pending.insert(ticket, pending);
+            }
+        }
     }
 }

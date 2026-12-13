@@ -1,13 +1,16 @@
 //! 节点协议消息（设计文档 6.4）。使用 Protobuf 编码加 4 字节长度前缀，未知字段会被忽略。
 
-use std::net::SocketAddr;
-
 use prost::Message;
 
 /// 单条消息上限，防止对方让本机分配过多内存。
 pub const MAX_LEN: usize = 64 * 1024;
-/// 单次协调携带的候选地址上限。
-pub const MAX_CANDIDATES: usize = 16;
+/// 协调内容的上限。
+pub const MAX_PAYLOAD: usize = 8 * 1024;
+/// 单次登记的匿名标识上限。
+pub const MAX_TOKENS: usize = 64;
+/// 单个设备关注的信箱上限。
+pub const MAX_MAILBOXES: usize = 64;
+pub const VERSION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -25,10 +28,10 @@ pub fn encode(msg: &impl Message) -> Vec<u8> {
     out
 }
 
-/// 设备发给协助节点。
+/// 设备发给协助者。
 #[derive(Clone, PartialEq, Message)]
 pub struct Request {
-    #[prost(oneof = "request::Kind", tags = "1, 2, 3")]
+    #[prost(oneof = "request::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub kind: Option<request::Kind>,
 }
 
@@ -41,13 +44,21 @@ pub mod request {
         Introduce(super::Introduce),
         #[prost(message, tag = "3")]
         RelayOpen(super::RelayOpen),
+        #[prost(message, tag = "4")]
+        MailPut(super::Mail),
+        #[prost(message, tag = "5")]
+        MailWatch(super::MailWatch),
+        #[prost(message, tag = "6")]
+        Announce(super::Announce),
+        #[prost(message, tag = "7")]
+        ListNodes(super::ListNodes),
     }
 }
 
-/// 协助节点发给设备。
+/// 协助者发给设备。
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: Option<event::Kind>,
 }
 
@@ -64,6 +75,12 @@ pub mod event {
         RelayReady(super::RelayReady),
         #[prost(message, tag = "5")]
         RelayRefused(super::RelayRefused),
+        #[prost(message, tag = "6")]
+        Mail(super::Mail),
+        #[prost(message, tag = "7")]
+        Announced(super::Announced),
+        #[prost(message, tag = "8")]
+        Nodes(super::Nodes),
     }
 }
 
@@ -79,13 +96,21 @@ impl From<event::Kind> for Event {
     }
 }
 
-/// 登记自己，以便被其他设备找到。身份取自 TLS 握手，不在消息中声明。
+/// 登记匿名标识，以便同网络的设备找到自己。可重复发送，以最后一次为准。
 #[derive(Clone, PartialEq, Message)]
-pub struct Register {}
+pub struct Register {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub tokens: Vec<Vec<u8>>,
+    /// 节点的访问口令。没有时按陌生人对待。
+    #[prost(string, tag = "3")]
+    pub password: String,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Registered {
-    /// 节点看到的设备地址。
+    /// 协助者看到的设备地址。
     #[prost(string, tag = "1")]
     pub observed: String,
     /// 地址查询使用的会话 ID 和密钥。
@@ -96,34 +121,44 @@ pub struct Registered {
     /// 第二个端口，用于判断 NAT 行为。0 表示不支持。
     #[prost(uint32, tag = "4")]
     pub observe_port: u32,
+    /// 愿意为该设备转发。
     #[prost(bool, tag = "5")]
     pub relay: bool,
+    #[prost(uint32, tag = "6")]
+    pub version: u32,
 }
 
-/// 请节点把 `payload` 转交给 `to`。节点不解析 `payload`。
+/// 请协助者转交 `payload`。协助者看不到其内容。
 #[derive(Clone, PartialEq, Message)]
 pub struct Introduce {
-    #[prost(bytes = "vec", tag = "1")]
-    pub to: Vec<u8>,
-    #[prost(bytes = "vec", tag = "2")]
+    /// 对方可能登记的匿名标识，转交给任一匹配者。
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub to: Vec<Vec<u8>>,
+    /// 回复某次 [`Introduced`] 时使用，此时忽略 `to`。
+    #[prost(uint64, tag = "2")]
+    pub reply_to: u64,
+    #[prost(bytes = "vec", tag = "3")]
     pub payload: Vec<u8>,
+    /// 失败时原样带回。
+    #[prost(uint64, tag = "4")]
+    pub id: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Introduced {
-    #[prost(bytes = "vec", tag = "1")]
-    pub from: Vec<u8>,
+    #[prost(uint64, tag = "1")]
+    pub from: u64,
     #[prost(bytes = "vec", tag = "2")]
     pub payload: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct IntroduceFailed {
-    #[prost(bytes = "vec", tag = "1")]
-    pub to: Vec<u8>,
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
 }
 
-/// 双方出示相同票据后，节点才开始转发。
+/// 双方出示相同票据后，协助者才开始转发。
 #[derive(Clone, PartialEq, Message)]
 pub struct RelayOpen {
     #[prost(bytes = "vec", tag = "1")]
@@ -144,44 +179,46 @@ pub struct RelayRefused {
     pub ticket: Vec<u8>,
 }
 
-/// 设备之间经节点交换的内容，即 `Introduce` 的 `payload`。
-///
-/// 目前以明文交给协助节点。端到端加密（设计文档 6.4）实现之前，只应使用自己的节点。
+/// 加入流程使用的加密信箱。内容由设备加密，协助者只负责暂存。
 #[derive(Clone, PartialEq, Message)]
-pub struct Introduction {
+pub struct Mail {
     #[prost(bytes = "vec", tag = "1")]
-    pub session: Vec<u8>,
+    pub address: Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
-    pub probe_key: Vec<u8>,
-    #[prost(string, repeated, tag = "3")]
-    pub candidates: Vec<String>,
-    #[prost(enumeration = "NatBehavior", tag = "4")]
-    pub nat: i32,
-    /// 转发票据。空表示不需要新的转发通道。
-    #[prost(bytes = "vec", tag = "5")]
-    pub relay_ticket: Vec<u8>,
-    #[prost(bool, tag = "6")]
-    pub reply: bool,
+    pub data: Vec<u8>,
 }
 
-impl Introduction {
-    pub fn session(&self) -> Result<[u8; 16], Error> {
-        array(&self.session, "session")
-    }
+/// 关注这些信箱：立即收到已有信件，之后有新信件时收到通知。以最后一次为准。
+#[derive(Clone, PartialEq, Message)]
+pub struct MailWatch {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub addresses: Vec<Vec<u8>>,
+}
 
-    pub fn probe_key(&self) -> Result<[u8; 32], Error> {
-        array(&self.probe_key, "probe_key")
-    }
+/// 请对方检查本机是否公网可达。
+#[derive(Clone, PartialEq, Message)]
+pub struct Announce {
+    /// 已签名的节点信息，见 `ofl-discovery`。
+    #[prost(bytes = "vec", tag = "1")]
+    pub info: Vec<u8>,
+    /// 检查通过后，允许对方推荐给其他设备。
+    #[prost(bool, tag = "2")]
+    pub publish: bool,
+}
 
-    /// 忽略无法解析和明显不可用的地址，并限制数量。
-    pub fn candidates(&self) -> Vec<SocketAddr> {
-        self.candidates
-            .iter()
-            .filter_map(|s| s.parse().ok())
-            .filter(|a: &SocketAddr| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
-            .take(MAX_CANDIDATES)
-            .collect()
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct Announced {
+    #[prost(bool, tag = "1")]
+    pub reachable: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ListNodes {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Nodes {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub infos: Vec<Vec<u8>>,
 }
 
 /// NAT 对外部端口的分配方式（设计文档 6.5）。
@@ -209,15 +246,5 @@ mod tests {
         let enc = encode(&msg);
         assert_eq!(enc.len() - 4, u32::from_be_bytes(enc[..4].try_into().unwrap()) as usize);
         assert_eq!(Request::decode(&enc[4..]).unwrap(), msg);
-    }
-
-    #[test]
-    fn unusable_candidates_are_dropped() {
-        let list = ["1.2.3.4:5", "bad", "0.0.0.0:1", "1.2.3.4:0", "224.0.0.1:5", "[2001:db8::1]:7"];
-        let mut intro = Introduction { candidates: list.map(String::from).to_vec(), ..Default::default() };
-        assert_eq!(intro.candidates().len(), 2);
-        intro.candidates = vec!["1.2.3.4:5".into(); 1000];
-        assert_eq!(intro.candidates().len(), MAX_CANDIDATES);
-        assert!(intro.session().is_err());
     }
 }

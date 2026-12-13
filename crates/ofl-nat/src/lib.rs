@@ -7,7 +7,7 @@ mod puncher;
 use std::net::{IpAddr, SocketAddr};
 
 pub use ofl_proto::message::NatBehavior;
-pub use puncher::{Action, Path, Puncher, Role, Status};
+pub use puncher::{Action, Path, Puncher, Role, Side, Status};
 
 /// 根据同一套接字在不同目标处看到的外部地址判断 NAT 行为。
 ///

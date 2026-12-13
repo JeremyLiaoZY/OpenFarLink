@@ -13,9 +13,28 @@ pub struct VirtualNic {
 }
 
 impl VirtualNic {
-    pub fn create(name: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<Self> {
-        let dev = tun_rs::DeviceBuilder::new().name(name).ipv4(addr, prefix, None).mtu(MTU).build_async()?;
-        Ok(Self { dev })
+    /// IPv4 和 IPv6 至少指定一个，均为地址和前缀长度。
+    ///
+    /// `guid` 固定时，Windows 会沿用之前的网络配置，而不是每次当作新网络。
+    pub fn create(
+        name: &str,
+        guid: [u8; 16],
+        ipv4: Option<(Ipv4Addr, u8)>,
+        ipv6: Option<(Ipv6Addr, u8)>,
+    ) -> io::Result<Self> {
+        let mut b = tun_rs::DeviceBuilder::new().name(name).mtu(MTU);
+        if let Some((ip, prefix)) = ipv4 {
+            b = b.ipv4(ip, prefix, None);
+        }
+        if let Some((ip, prefix)) = ipv6 {
+            b = b.ipv6(ip, prefix);
+        }
+        // 同一台机器可能有其他默认路由，较高的跃点数避免影响它们
+        #[cfg(windows)]
+        let b = b.metric(50).device_guid(u128::from_be_bytes(guid));
+        #[cfg(not(windows))]
+        let _ = guid;
+        Ok(Self { dev: b.build_async()? })
     }
 
     pub fn name(&self) -> io::Result<String> {

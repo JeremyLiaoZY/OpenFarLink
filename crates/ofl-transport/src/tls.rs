@@ -13,9 +13,10 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls13_signature_with_raw_key},
     pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
     server::{
-        AlwaysResolvesServerRawPublicKeys,
+        ClientHello, ResolvesServerCert,
         danger::{ClientCertVerified, ClientCertVerifier},
     },
+    sign::CertifiedKey,
     version::TLS13,
 };
 
@@ -143,12 +144,32 @@ pub fn client(key: &SecretKey, expected: PublicKey, alpn: &[u8]) -> anyhow::Resu
     Ok(QuicClientConfig::try_from(cfg)?)
 }
 
-pub fn server(key: &SecretKey, alpns: &[&[u8]]) -> anyhow::Result<QuicServerConfig> {
+/// 按对方请求的协议出示不同的密钥，使协助节点的身份与设备身份互不关联（设计文档 6.1）。
+#[derive(Debug)]
+struct KeyByAlpn(Vec<(Vec<u8>, Arc<CertifiedKey>)>);
+
+impl ResolvesServerCert for KeyByAlpn {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let wanted: Vec<_> = hello.alpn()?.collect();
+        // 对方只能请求一种协议，防止用一次握手试探两种身份
+        let [wanted] = wanted[..] else { return None };
+        self.0.iter().find(|(alpn, _)| alpn == wanted).map(|(_, key)| key.clone())
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// `keys` 为接受的协议及其使用的密钥。
+pub fn server(keys: &[(&[u8], &SecretKey)]) -> anyhow::Result<QuicServerConfig> {
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(Arc::new(AnyClient))
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key.certified_key())));
-    cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+        .with_cert_resolver(Arc::new(KeyByAlpn(
+            keys.iter().map(|(alpn, key)| (alpn.to_vec(), key.certified_key())).collect(),
+        )));
+    cfg.alpn_protocols = keys.iter().map(|(alpn, _)| alpn.to_vec()).collect();
     cfg.send_tls13_tickets = 0;
     Ok(QuicServerConfig::try_from(cfg)?)
 }

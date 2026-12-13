@@ -1,4 +1,4 @@
-//! 设备一侧的转发通道：把发往某通道的 QUIC 包封装进与转发节点的连接。
+//! 设备一侧的转发通道：把发往某通道的 QUIC 包封装进与转发者的连接。
 
 use std::{
     collections::HashMap,
@@ -7,35 +7,42 @@ use std::{
 
 use bytes::Bytes;
 use noq::Connection;
-use ofl_proto::DATAGRAM_RELAY;
+use ofl_identity::PublicKey;
+use ofl_proto::{DATAGRAM_RELAY_IN, DATAGRAM_RELAY_OUT};
 use tokio::sync::mpsc;
 
 use crate::{Mux, Reassembler, Route, split};
 
 /// 转发数据报的最大长度。取值低于 1200 字节路径能承载的数据报上限，
-/// 节点无需重新分片即可转给任意一方。
+/// 转发者无需重新分片即可转给任意一方。
 pub const MAX_RELAYED: usize = 1100;
 const QUEUE: usize = 1024;
 
-/// 一条与转发节点的连接上的所有通道。
+/// 一条与转发者的连接上的所有通道。
 #[derive(Debug)]
 pub struct RelayPort {
     mux: Arc<Mux>,
     conn: Connection,
-    channels: Mutex<HashMap<u32, Reassembler>>,
+    via: PublicKey,
+    member: bool,
+    channels: Mutex<HashMap<u32, (Route, Reassembler)>>,
 }
 
 impl RelayPort {
-    pub fn new(mux: Arc<Mux>, conn: Connection) -> Arc<Self> {
-        Arc::new(Self { mux, conn, channels: Mutex::default() })
+    /// `member` 表示转发者是同网络设备，而不是独立节点。
+    pub fn new(mux: Arc<Mux>, conn: Connection, via: PublicKey, member: bool) -> Arc<Self> {
+        Arc::new(Self { mux, conn, via, member, channels: Mutex::default() })
     }
 
     pub fn open(&self, channel: u32) -> Route {
         let (tx, mut rx) = mpsc::channel::<Bytes>(QUEUE);
-        self.channels.lock().unwrap().insert(channel, Reassembler::default());
-        self.mux.add_relay(channel, tx);
+        let route = self.mux.add_relay(self.via, self.member, tx);
+        let old = self.channels.lock().unwrap().insert(channel, (route, Reassembler::default()));
+        if let Some((old, _)) = old {
+            self.mux.remove_relay(old);
+        }
         let conn = self.conn.clone();
-        let mut prefix = vec![DATAGRAM_RELAY];
+        let mut prefix = vec![DATAGRAM_RELAY_OUT];
         prefix.extend(channel.to_be_bytes());
         // 通道从 Mux 移除后，发送端被丢弃，任务随之结束
         tokio::spawn(async move {
@@ -50,28 +57,28 @@ impl RelayPort {
                 }
             }
         });
-        Route::Relay { id: channel }
+        route
     }
 
-    /// 处理从转发节点收到的数据报，非转发数据会被忽略。
+    /// 处理转发者转来的数据报，其他数据会被忽略。
     pub fn deliver(&self, mut data: Bytes) {
-        if data.len() < 5 || data[0] != DATAGRAM_RELAY {
+        if data.len() < 5 || data[0] != DATAGRAM_RELAY_IN {
             return;
         }
         let head = data.split_to(5);
         let channel = u32::from_be_bytes(head[1..5].try_into().unwrap());
         let packet = match self.channels.lock().unwrap().get_mut(&channel) {
-            Some(r) => r.push(data),
+            Some((route, r)) => r.push(data).map(|p| (*route, p)),
             None => None,
         };
-        if let Some(packet) = packet {
-            self.mux.inject(channel, packet);
+        if let Some((route, packet)) = packet {
+            self.mux.inject(route, packet);
         }
     }
 
     pub fn close(&self) {
-        for (channel, _) in self.channels.lock().unwrap().drain() {
-            self.mux.remove_relay(channel);
+        for (_, (route, _)) in self.channels.lock().unwrap().drain() {
+            self.mux.remove_relay(route);
         }
     }
 }

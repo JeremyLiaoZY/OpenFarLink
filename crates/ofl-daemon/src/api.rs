@@ -1,0 +1,587 @@
+//! 本地管理接口的服务端。
+
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use ofl_api::{self as api, MAX_LINE, Request, Response};
+use ofl_identity::{PublicKey, SecretKey, Standing, record::RelayMode, state::View};
+use ofl_node::{
+    InviteOptions, JoinState, Node,
+    settings::{format_node, parse_node},
+};
+use ofl_transport::Route;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::Semaphore,
+};
+
+use crate::nics::Nics;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLIENTS: usize = 32;
+
+pub struct Server {
+    pub node: Arc<Node>,
+    pub nics: Arc<Nics>,
+    pub public_only: bool,
+}
+
+/// 已占用的接口位置。
+pub struct Listener {
+    #[cfg(unix)]
+    listener: tokio::net::UnixListener,
+    #[cfg(windows)]
+    first: tokio::net::windows::named_pipe::NamedPipeServer,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Listener {
+    pub fn bind(path: &Path) -> anyhow::Result<Self> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            bail!("已有后台服务在运行（{}）", path.display());
+        }
+        if let Some(dir) = path.parent().filter(|d| !d.exists()) {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let _ = fs::remove_file(path);
+        let listener = tokio::net::UnixListener::bind(path)
+            .with_context(|| format!("无法创建管理接口 {}", path.display()))?;
+        // 只有运行服务的用户（通常为 root）能够管理网络
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(Self { listener, path: path.into() })
+    }
+
+    pub async fn serve(self, server: Arc<Server>) -> anyhow::Result<()> {
+        let limit = Arc::new(Semaphore::new(MAX_CLIENTS));
+        loop {
+            let permit = limit.clone().acquire_owned().await?;
+            match self.listener.accept().await {
+                Ok((stream, _)) => {
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        server.handle(stream).await;
+                        drop(permit);
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("管理接口出错：{e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(windows)]
+impl Listener {
+    /// 命名管道的默认权限只允许管理员、系统和创建者写入，且拒绝远程访问。
+    pub fn bind(path: &Path) -> anyhow::Result<Self> {
+        let first = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(path)
+            .with_context(|| format!("无法创建管理接口 {}，可能已有后台服务在运行", path.display()))?;
+        Ok(Self { first, path: path.into() })
+    }
+
+    pub async fn serve(self, server: Arc<Server>) -> anyhow::Result<()> {
+        let limit = Arc::new(Semaphore::new(MAX_CLIENTS));
+        let mut pipe = self.first;
+        loop {
+            let permit = limit.clone().acquire_owned().await?;
+            let connected = pipe.connect().await;
+            let next = tokio::net::windows::named_pipe::ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&self.path)?;
+            let stream = std::mem::replace(&mut pipe, next);
+            if connected.is_ok() {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    server.handle(stream).await;
+                    drop(permit);
+                });
+            }
+        }
+    }
+}
+
+fn standing_name(s: Standing) -> &'static str {
+    match s {
+        Standing::Member => "member",
+        Standing::Revoked => "revoked",
+        Standing::Expired => "expired",
+        Standing::Suspended => "suspended",
+        Standing::Unknown => "unknown",
+    }
+}
+
+fn relay_name(mode: i32) -> &'static str {
+    match RelayMode::try_from(mode).unwrap_or(RelayMode::None) {
+        RelayMode::Any => "any",
+        RelayMode::Members => "members",
+        RelayMode::None => "none",
+    }
+}
+
+fn parse_relay(s: &str) -> anyhow::Result<RelayMode> {
+    Ok(match s {
+        "any" => RelayMode::Any,
+        "members" => RelayMode::Members,
+        "none" => RelayMode::None,
+        _ => bail!("转发限制应为 any、members 或 none"),
+    })
+}
+
+fn parse_ip(s: Option<String>) -> anyhow::Result<Option<Ipv4Addr>> {
+    s.map(|s| s.parse().with_context(|| format!("“{s}”不是 IPv4 地址"))).transpose()
+}
+
+/// 按完整名称、ID 或 ID 的开头查找。
+fn find<'a>(
+    what: &str,
+    key: &str,
+    items: impl Iterator<Item = (PublicKey, &'a str)>,
+) -> anyhow::Result<PublicKey> {
+    let (key, items) = (key.trim(), items.collect::<Vec<_>>());
+    let lower = key.to_lowercase();
+    let by_id = |id: &PublicKey| {
+        lower.len() >= 4 && id.to_string().starts_with(&lower) || lower == id.fingerprint().to_lowercase()
+    };
+    let mut found: Vec<_> = items.iter().filter(|(_, n)| *n == key).map(|i| i.0).collect();
+    if found.is_empty() {
+        found = items.iter().filter(|(id, _)| by_id(id)).map(|i| i.0).collect();
+    }
+    match found[..] {
+        [id] => Ok(id),
+        [] => bail!("没有找到{what}“{key}”"),
+        _ => bail!("有多个{what}符合“{key}”，请改用 ID"),
+    }
+}
+
+impl Server {
+    async fn handle(&self, stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let (rx, mut tx) = tokio::io::split(stream);
+        let exchange = async {
+            let mut line = String::new();
+            BufReader::new(rx.take(MAX_LINE as u64)).read_line(&mut line).await?;
+            let response = match serde_json::from_str(&line) {
+                Ok(request) => {
+                    self.execute(request).unwrap_or_else(|e| Response::Error { message: format!("{e:#}") })
+                }
+                Err(_) => Response::Error {
+                    message: "无法识别请求，ofl 与 ofld 的版本可能不同".into()
+                },
+            };
+            let mut text = serde_json::to_string(&response)?;
+            text.push('\n');
+            tx.write_all(text.as_bytes()).await?;
+            tx.flush().await?;
+            // 等对方读完再关闭，命名管道关闭时会丢弃未读的内容
+            let _ = tokio::time::timeout(Duration::from_secs(2), tx.shutdown()).await;
+            anyhow::Ok(())
+        };
+        match tokio::time::timeout(TIMEOUT, exchange).await {
+            Ok(Err(e)) => tracing::debug!("管理接口连接出错：{e:#}"),
+            Err(_) => tracing::debug!("管理接口连接超时"),
+            Ok(Ok(())) => {}
+        }
+    }
+
+    fn network(&self, key: Option<&str>) -> anyhow::Result<PublicKey> {
+        let names = self
+            .node
+            .networks()
+            .each(|id, n| (*id, n.view.genesis.as_ref().map(|g| g.name.clone()).unwrap_or_default()));
+        match (key, &names[..]) {
+            (Some(key), _) => find("网络", key, names.iter().map(|(id, n)| (*id, n.as_str()))),
+            (None, [(id, _)]) => Ok(*id),
+            (None, []) => bail!("本机尚未加入任何网络"),
+            (None, _) => bail!("本机加入了多个网络，请用 --network 指定"),
+        }
+    }
+
+    fn view(&self, id: &PublicKey) -> anyhow::Result<Arc<View>> {
+        self.node.networks().view(id).context("本机没有加入该网络")
+    }
+
+    /// 包括过期和暂停的设备。
+    fn device(&self, network: &PublicKey, key: &str) -> anyhow::Result<PublicKey> {
+        let view = self.view(network)?;
+        let members = view.members.values().map(|m| (m.device, m.name.as_str()));
+        let others = view.expired.iter().chain(&view.suspended).map(|d| (*d, ""));
+        find("设备", key, members.chain(others))
+    }
+
+    /// 查找待批准的申请。
+    fn request(&self, key: &str) -> anyhow::Result<(PublicKey, PublicKey)> {
+        let lists = self
+            .node
+            .networks()
+            .each(|id, n| n.requests().map(|r| (*id, r.device, r.name.clone())).collect::<Vec<_>>());
+        let all: Vec<_> = lists.into_iter().flatten().collect();
+        let device = find("申请", key, all.iter().map(|r| (r.1, r.2.as_str())))?;
+        match all.iter().filter(|r| r.1 == device).map(|r| r.0).collect::<Vec<_>>()[..] {
+            [network] => Ok((network, device)),
+            _ => bail!("该设备同时申请加入多个网络，请先拒绝其中一个"),
+        }
+    }
+
+    fn execute(&self, request: Request) -> anyhow::Result<Response> {
+        let node = &self.node;
+        if self.public_only && matches!(request, Request::Create { .. } | Request::Join { .. }) {
+            bail!("本机只作为公共节点运行（--public-only），不能加入网络");
+        }
+        match request {
+            Request::Status => return Ok(Response::Status(Box::new(self.status()))),
+            Request::Create { name, range } => {
+                let range = range
+                    .map(|r| -> anyhow::Result<_> {
+                        let (ip, prefix) = r.split_once('/').context("网段格式应为 10.66.0.0/24")?;
+                        let ip: Ipv4Addr = ip.parse().context("网段格式应为 10.66.0.0/24")?;
+                        if !ip.is_private() && !(ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64) {
+                            bail!("请使用私有网段，例如 10.66.0.0/24");
+                        }
+                        Ok((ip, prefix.parse().context("网段格式应为 10.66.0.0/24")?))
+                    })
+                    .transpose()?;
+                let id = node.create_network(&name, range)?;
+                let phrase = self.phrase(&id)?;
+                return Ok(Response::Created { network: id.to_string(), phrase });
+            }
+            Request::Phrase { network } => {
+                return Ok(Response::Phrase { phrase: self.phrase(&self.network(network.as_deref())?)? });
+            }
+            Request::ConfirmBackup { network, phrase } => {
+                let id = self.network(network.as_deref())?;
+                if SecretKey::from_phrase(&phrase)?.public() != id {
+                    bail!("恢复短语不属于该网络，请核对后重试");
+                }
+                node.networks().forget_root(&id)?;
+            }
+            Request::Invite { network, preauthorized, hours, name, owner, ipv4 } => {
+                let options = InviteOptions {
+                    preauthorized,
+                    valid: hours.unwrap_or(0).saturating_mul(3600).min(365 * 86400),
+                    name,
+                    owner,
+                    ipv4: parse_ip(ipv4)?,
+                };
+                let link = node.invite(&self.network(network.as_deref())?, options)?;
+                return Ok(Response::Link { link });
+            }
+            Request::RevokeInvite { network, invite } => {
+                let id = self.network(network.as_deref())?;
+                let view = self.view(&id)?;
+                node.revoke_invite(&id, &find("邀请", &invite, view.invites.keys().map(|i| (*i, "")))?)?;
+            }
+            Request::Join { link } => {
+                let (network, joined) = node.join(link.trim())?;
+                return Ok(Response::Joined {
+                    network: network.to_string(),
+                    waiting: !joined,
+                    fingerprint: node.id().fingerprint(),
+                });
+            }
+            Request::CancelJoin { network } => {
+                let joins = node.joins();
+                node.cancel_join(&find("申请", &network, joins.iter().map(|j| (j.0, j.1.as_str())))?)?;
+            }
+            Request::Leave { network } => node.leave(&self.network(Some(&network))?)?,
+            Request::Approve { device, name } => {
+                let (network, device) = self.request(&device)?;
+                node.approve(&network, &device, name)?;
+            }
+            Request::Deny { device } => {
+                let (network, device) = self.request(&device)?;
+                node.deny(&network, &device)?;
+            }
+            Request::Remove { network, device } => {
+                let id = self.network(network.as_deref())?;
+                let device = self.device(&id, &device)?;
+                if device == node.id() {
+                    bail!("不能移除本机。退出网络请使用 ofl leave");
+                }
+                node.remove_member(&id, &device)?;
+            }
+            Request::Update { network, device, name, owner, ipv4 } => {
+                let id = self.network(network.as_deref())?;
+                let device = self.device(&id, &device)?;
+                node.update_member(&id, &device, name, owner, parse_ip(ipv4)?)?;
+            }
+            Request::AdminAdd { network, device, phrase } => {
+                let id = self.network(network.as_deref())?;
+                node.grant_admin(&id, &phrase, &self.device(&id, &device)?)?;
+            }
+            Request::AdminRevoke { network, device, phrase, compromised } => {
+                let id = self.network(network.as_deref())?;
+                node.revoke_admin(&id, &phrase, &self.device(&id, &device)?, compromised)?;
+            }
+            Request::NodeAdd { network, node: text, local } => {
+                let parsed = parse_node(&text)?;
+                if local {
+                    node.update_settings(|s| {
+                        s.nodes.retain(|n| parse_node(n).is_ok_and(|n| n.id != parsed.id));
+                        s.nodes.push(format_node(&parsed));
+                    })?;
+                } else {
+                    node.set_policy(&self.network(network.as_deref())?, |p| {
+                        p.nodes.retain(|n| n.id != parsed.id);
+                        p.nodes.push(parsed);
+                    })?;
+                }
+            }
+            Request::NodeRemove { network, id, local } => {
+                if local {
+                    let nodes = node.settings().node_refs();
+                    let target = find("节点", &id, nodes.iter().filter_map(|n| Some((n.key()?, ""))))?;
+                    node.update_settings(|s| {
+                        s.nodes.retain(|n| parse_node(n).is_ok_and(|n| n.key() != Some(target)));
+                    })?;
+                } else {
+                    let network = self.network(network.as_deref())?;
+                    let view = self.view(&network)?;
+                    let nodes = view.policy.nodes.iter().filter_map(|n| Some((n.key()?, "")));
+                    let target = find("节点", &id, nodes)?;
+                    node.set_policy(&network, |p| p.nodes.retain(|n| n.key() != Some(target)))?;
+                }
+            }
+            Request::Policy { network, relay, own_nodes_only, cert_days } => {
+                let relay = relay.map(|r| parse_relay(&r)).transpose()?;
+                if cert_days.is_some_and(|d| !(7..=3650).contains(&d)) {
+                    bail!("证书有效期应为 7 到 3650 天");
+                }
+                let id = self.network(network.as_deref())?;
+                if own_nodes_only == Some(true) && self.view(&id)?.policy.nodes.is_empty() {
+                    bail!("请先用 ofl node add 添加网络自己的节点，否则设备之间将无法联系");
+                }
+                node.set_policy(&id, |p| {
+                    p.relay = relay.map_or(p.relay, |r| r as i32);
+                    p.own_nodes_only = own_nodes_only.unwrap_or(p.own_nodes_only);
+                    p.cert_days = cert_days.unwrap_or(p.cert_days);
+                })?;
+            }
+            Request::Settings => {
+                return Ok(Response::Settings { settings: serde_json::to_value(node.settings())? });
+            }
+            Request::Set { key, value } => self.set(&key, &value)?,
+            Request::Acknowledge => node.update_settings(|s| s.assist_notified = true)?,
+        }
+        Ok(Response::Done)
+    }
+
+    fn phrase(&self, id: &PublicKey) -> anyhow::Result<String> {
+        let phrase = self.node.networks().with(id, |n| n.root().map(SecretKey::to_phrase));
+        phrase.flatten().context("本机没有保存该网络的恢复短语，它只在创建网络的设备上、确认备份之前可以查看")
+    }
+
+    /// 按现有值的类型解析新值。
+    fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        let mut settings = serde_json::to_value(self.node.settings())?;
+        let name = key.replace('-', "_");
+        let slot = settings.get_mut(&name).filter(|_| !matches!(&name[..], "assist_notified" | "nodes"));
+        let Some(slot) = slot else { bail!("没有设置项“{key}”，可用 ofl settings 查看") };
+        *slot = match slot {
+            Value::Bool(_) => match value {
+                "on" | "true" | "yes" => json!(true),
+                "off" | "false" | "no" => json!(false),
+                _ => bail!("该项应为 on 或 off"),
+            },
+            Value::Number(_) => json!(value.parse::<u64>().context("该项应为非负整数")?),
+            Value::Array(_) => json!(value.split_whitespace().collect::<Vec<_>>()),
+            _ => json!(value),
+        };
+        let mut new: ofl_node::Settings =
+            serde_json::from_value(settings).with_context(|| format!("“{value}”不是有效的值"))?;
+        new.device_name = ofl_identity::state::clean_name(&new.device_name);
+        if new.device_name.is_empty() {
+            bail!("设备名不能为空");
+        }
+        self.node.update_settings(|s| *s = new)
+    }
+
+    fn status(&self) -> api::Status {
+        let node = &self.node;
+        let (me, settings) = (node.id(), node.settings());
+        let peers = node.status();
+        let mut notices = self.nics.errors();
+        let networks: Vec<_> = node.networks().each(|id, n| {
+            let v = &n.view;
+            let name = v.genesis.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+            if n.root().is_some() {
+                notices.push(format!(
+                    "网络“{name}”的恢复短语尚未确认备份，目前仍保存在本机。\
+                     用 ofl phrase 查看并抄写后，运行 ofl confirm-backup"
+                ));
+            }
+            match v.standing(&me) {
+                Standing::Member => {}
+                Standing::Revoked => notices.push(format!("本机已被移出网络“{name}”")),
+                s => notices.push(format!(
+                    "本机在网络“{name}”中的证书{}，请让管理员运行 ofl member restore，并检查系统时间",
+                    if s == Standing::Expired { "已过期" } else { "已暂停" }
+                )),
+            }
+            if v.admins.contains(&me) {
+                notices.extend(
+                    n.requests().map(|r| {
+                        format!("“{}”申请加入网络“{name}”，指纹 {}", r.name, r.device.fingerprint())
+                    }),
+                );
+            }
+            let member = |id: &PublicKey| peers.iter().find(|p| p.id == *id);
+            let mut members: Vec<_> = v
+                .members
+                .values()
+                .map(|m| {
+                    let peer = member(&m.device);
+                    let path = peer.and_then(|p| p.active);
+                    let rtt = peer.and_then(|p| p.paths.iter().find(|x| Some(x.0) == p.active)).map(|x| x.1);
+                    api::Member {
+                        id: m.device.to_string(),
+                        name: m.name.clone(),
+                        owner: m.owner.clone(),
+                        fingerprint: m.device.fingerprint(),
+                        ipv4: m.ipv4.filter(|_| !m.ipv4_conflict).map(|ip| ip.to_string()),
+                        ipv6: m.ipv6.to_string(),
+                        admin: m.admin,
+                        me: m.device == me,
+                        standing: match m.kind {
+                            ofl_identity::MemberKind::Provisional => "provisional".into(),
+                            _ => "member".into(),
+                        },
+                        expires: m.expires,
+                        path: path.map(|r| match r {
+                            Route::Direct { addr, .. } => format!("直连 {addr}"),
+                            r => r.to_string(),
+                        }),
+                        rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
+                        reason: peer.and_then(|p| p.reason).map(|r| r.to_string()),
+                    }
+                })
+                .collect();
+            let others = v.expired.iter().chain(&v.suspended);
+            members.extend(others.map(|d| api::Member {
+                id: d.to_string(),
+                fingerprint: d.fingerprint(),
+                me: *d == me,
+                standing: standing_name(v.standing(d)).into(),
+                ..Default::default()
+            }));
+            let now = ofl_node::network::now_unix();
+            let invites = v.invites.values().filter(|i| i.used_by.is_none() && now < i.grant.expires);
+            api::Network {
+                id: id.to_string(),
+                range: v
+                    .genesis
+                    .as_ref()
+                    .map(|g| format!("{}/{}", Ipv4Addr::from(g.ipv4), g.prefix))
+                    .unwrap_or_default(),
+                admin: v.admins.contains(&me),
+                standing: standing_name(v.standing(&me)).into(),
+                interface: self.nics.name(id),
+                members,
+                requests: n
+                    .requests()
+                    .map(|r| api::JoinRequest {
+                        device: r.device.to_string(),
+                        name: r.name.clone(),
+                        fingerprint: r.device.fingerprint(),
+                    })
+                    .collect(),
+                invites: invites
+                    .map(|i| api::Invite {
+                        id: i.id.to_string(),
+                        preauthorized: i.grant.preauthorized,
+                        expires: i.grant.expires,
+                        contested: i.contested,
+                    })
+                    .collect(),
+                nodes: v.policy.nodes.iter().map(format_node).collect(),
+                relay: relay_name(v.policy.relay).into(),
+                own_nodes_only: v.policy.own_nodes_only,
+                name,
+            }
+        });
+        let stats = node.assist_stats();
+        api::Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            device: me.to_string(),
+            name: settings.device_name.clone(),
+            fingerprint: me.fingerprint(),
+            networks,
+            joins: node
+                .joins()
+                .into_iter()
+                .map(|(id, name, state)| api::Join {
+                    network: id.to_string(),
+                    name,
+                    error: match state {
+                        JoinState::Waiting => None,
+                        JoinState::Failed(e) => Some(e),
+                    },
+                })
+                .collect(),
+            nodes: node
+                .helper_status()
+                .into_iter()
+                .map(|h| api::Node {
+                    id: h.id.to_string(),
+                    addrs: h.addrs,
+                    member: h.member,
+                    relay: h.relay,
+                    connected: h.connected,
+                    error: h.error,
+                })
+                .collect(),
+            assist: api::Assist {
+                node: node.node_id().to_string(),
+                port: node.port(),
+                reachable: node.reachable(),
+                address: node.public_addresses().first().map(|a| a.to_string()),
+                strangers_enabled: settings.assist_strangers,
+                paused: node.assist_paused(),
+                known_nodes: node.known_nodes().0,
+                notice_needed: settings.assist_strangers && !settings.assist_notified,
+                strangers: stats.strangers,
+                trusted: stats.trusted,
+                relays: stats.relays,
+                month_bytes: stats.month_bytes,
+                relay_members: settings.relay_members,
+            },
+            notices,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_by_name_or_id() {
+        let ids = [SecretKey::generate().public(), SecretKey::generate().public()];
+        let items = || [(ids[0], "nas"), (ids[1], "laptop")].into_iter();
+        assert_eq!(find("设备", "nas", items()).unwrap(), ids[0]);
+        assert_eq!(find("设备", &ids[1].to_string()[..8], items()).unwrap(), ids[1]);
+        assert_eq!(find("设备", &ids[1].fingerprint(), items()).unwrap(), ids[1]);
+        assert!(find("设备", "", items()).is_err());
+        assert!(find("设备", "x", items()).is_err());
+        assert!(find("设备", "nas", [(ids[0], "nas"), (ids[1], "nas")].into_iter()).is_err());
+    }
+}

@@ -1,0 +1,292 @@
+//! 后台服务 `ofld` 的本地管理接口（设计文档 8.1）。
+//!
+//! 每个连接发送一行 JSON 请求，收到一行 JSON 回复。Windows 使用命名管道，Linux 使用 Unix
+//! 套接字，权限均限制为管理员。**能访问该接口的人就能管理网络。**
+
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+/// 单行上限。
+pub const MAX_LINE: usize = 1024 * 1024;
+
+/// 默认位置。可用环境变量 `OFL_SOCKET` 覆盖。
+pub fn default_socket() -> PathBuf {
+    match std::env::var_os("OFL_SOCKET") {
+        Some(p) => p.into(),
+        None if cfg!(windows) => r"\\.\pipe\openfarlink".into(),
+        None => "/run/openfarlink/ofld.sock".into(),
+    }
+}
+
+/// 网络可用名称、ID 或 ID 的开头指定，只有一个网络时可省略。设备同理。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum Request {
+    Status,
+    Create {
+        name: String,
+        /// 例如 `10.66.0.0/24`。省略时随机选取。
+        range: Option<String>,
+    },
+    Phrase {
+        network: Option<String>,
+    },
+    /// 确认已保存恢复短语，从本机删除网络密钥。
+    ConfirmBackup {
+        network: Option<String>,
+        phrase: String,
+    },
+    Invite {
+        network: Option<String>,
+        preauthorized: bool,
+        hours: Option<u64>,
+        name: String,
+        owner: String,
+        ipv4: Option<String>,
+    },
+    RevokeInvite {
+        network: Option<String>,
+        invite: String,
+    },
+    Join {
+        link: String,
+    },
+    CancelJoin {
+        network: String,
+    },
+    Leave {
+        network: String,
+    },
+    Approve {
+        device: String,
+        name: Option<String>,
+    },
+    Deny {
+        device: String,
+    },
+    Remove {
+        network: Option<String>,
+        device: String,
+    },
+    /// 修改名称、归属或地址，也用于恢复已暂停、过期的设备。
+    Update {
+        network: Option<String>,
+        device: String,
+        name: Option<String>,
+        owner: Option<String>,
+        ipv4: Option<String>,
+    },
+    AdminAdd {
+        network: Option<String>,
+        device: String,
+        phrase: String,
+    },
+    AdminRevoke {
+        network: Option<String>,
+        device: String,
+        phrase: String,
+        compromised: bool,
+    },
+    /// `local` 为真时只对本机有效，否则写入网络策略。
+    NodeAdd {
+        network: Option<String>,
+        node: String,
+        local: bool,
+    },
+    NodeRemove {
+        network: Option<String>,
+        id: String,
+        local: bool,
+    },
+    Policy {
+        network: Option<String>,
+        /// `any`、`members` 或 `none`。
+        relay: Option<String>,
+        own_nodes_only: Option<bool>,
+        cert_days: Option<u32>,
+    },
+    Settings,
+    Set {
+        key: String,
+        value: String,
+    },
+    /// 用户已得知默认会为陌生人协调连接。
+    Acknowledge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+pub enum Response {
+    Done,
+    Error { message: String },
+    Status(Box<Status>),
+    Created { network: String, phrase: String },
+    Phrase { phrase: String },
+    Link { link: String },
+    Joined { network: String, waiting: bool, fingerprint: String },
+    Settings { settings: serde_json::Value },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub device: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub networks: Vec<Network>,
+    pub joins: Vec<Join>,
+    pub nodes: Vec<Node>,
+    pub assist: Assist,
+    /// 需要用户留意的事项。
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Network {
+    pub id: String,
+    pub name: String,
+    pub range: String,
+    pub admin: bool,
+    /// 本机的成员状态。正常时为 `member`。
+    pub standing: String,
+    pub interface: Option<String>,
+    pub members: Vec<Member>,
+    pub requests: Vec<JoinRequest>,
+    pub invites: Vec<Invite>,
+    pub nodes: Vec<String>,
+    pub relay: String,
+    pub own_nodes_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub fingerprint: String,
+    pub ipv4: Option<String>,
+    pub ipv6: String,
+    pub admin: bool,
+    pub me: bool,
+    /// `member`、`provisional`、`revoked`、`expired` 或 `suspended`。
+    pub standing: String,
+    /// 证书到期时间，Unix 秒。
+    pub expires: u64,
+    /// 当前路径的说明。`None` 表示未连接。
+    pub path: Option<String>,
+    pub rtt_ms: Option<f64>,
+    /// 未连接或未能直连的原因。
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub device: String,
+    pub name: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Invite {
+    pub id: String,
+    pub preauthorized: bool,
+    pub expires: u64,
+    pub contested: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Join {
+    pub network: String,
+    pub name: String,
+    /// 失败原因。`None` 表示仍在等待批准。
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    pub addrs: Vec<String>,
+    pub member: bool,
+    pub relay: bool,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Assist {
+    /// 本机作为节点时的 ID 和端口。
+    pub node: String,
+    pub port: u16,
+    pub reachable: Option<bool>,
+    /// 在路由器或公网上的地址。
+    pub address: Option<String>,
+    pub strangers_enabled: bool,
+    /// 暂停为陌生人服务的原因。
+    pub paused: Option<String>,
+    /// 是否需要向用户说明该项默认开启。
+    pub notice_needed: bool,
+    pub strangers: usize,
+    pub trusted: usize,
+    pub relays: usize,
+    pub month_bytes: u64,
+    pub relay_members: bool,
+    /// 名单中的公共节点数量。
+    pub known_nodes: usize,
+}
+
+/// 发送一条请求。
+pub fn call(socket: &Path, request: &Request) -> io::Result<Response> {
+    let stream = connect(socket)?;
+    let mut line = serde_json::to_string(request)?;
+    line.push('\n');
+    (&stream).write_all(line.as_bytes())?;
+    let mut reply = String::new();
+    io::Read::take(BufReader::new(&stream), MAX_LINE as u64).read_line(&mut reply)?;
+    if reply.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "后台服务没有回复"));
+    }
+    Ok(serde_json::from_str(&reply)?)
+}
+
+#[cfg(unix)]
+fn connect(socket: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(socket)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const PIPE_BUSY: i32 = 231;
+    // 防止有人抢先创建同名管道，冒用调用者的权限
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    for _ in 0..50 {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION);
+        match options.open(socket) {
+            Err(e) if e.raw_os_error() == Some(PIPE_BUSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "后台服务繁忙"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_single_line_json() {
+        let r = Request::Create { name: "家\n里".into(), range: None };
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains('\n') && text.contains(r#""cmd":"create""#));
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), r);
+        let r = Response::Status(Box::default());
+        assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+    }
+}

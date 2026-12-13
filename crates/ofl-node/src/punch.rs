@@ -6,12 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ofl_nat::{Action, NatBehavior, Puncher, Status};
-use ofl_proto::{message::Introduction, probe::SessionId};
+use ofl_identity::PublicKey;
+use ofl_nat::{Action, Puncher, Role, Side, Status};
+use ofl_proto::{introduction::Introduction, probe::SessionId};
 use ofl_transport::Route;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::Inner;
+use crate::{Inner, coordinate::Local};
 
 /// 得出结果后继续回应对方的时间，对方可能稍晚才确认。
 const LINGER: Duration = Duration::from_secs(10);
@@ -19,23 +20,34 @@ const LINGER: Duration = Duration::from_secs(10);
 /// 使用 `keys` 中的会话和密钥打洞，目标为 `remote` 的候选地址。
 pub async fn punch(
     inner: Arc<Inner>,
+    peer: PublicKey,
     keys: &Introduction,
     remote: &Introduction,
-    nat: NatBehavior,
+    local: &Local,
 ) -> Option<Route> {
     let (session, key) = (keys.session().ok()?, keys.probe_key().ok()?);
-    let mut puncher = Puncher::new(
-        session,
-        key,
-        inner.mains.clone(),
-        remote.candidates(),
-        nat,
-        remote.nat(),
-        Instant::now(),
-    );
+    let side = Side { nat: local.nat, step: local.step, last_port: local.last_port };
+    let other = Side { nat: remote.nat(), step: remote.port_step, last_port: remote.last_port.parse().ok() };
+    let mut puncher =
+        Puncher::new(session, key, inner.mains.clone(), remote.candidates(), side, other, Instant::now());
+    // 已有其他碰撞在进行时，只做直接探测
+    let permit = match puncher.role() {
+        Role::None => None,
+        _ => {
+            let permit = inner.collision.clone().try_acquire_owned().ok();
+            if permit.is_none() {
+                puncher.direct_only();
+                inner.postponed.lock().unwrap().insert(peer);
+            }
+            permit
+        }
+    };
     tracing::debug!("开始打洞，候选 {:?}，碰撞角色 {:?}", remote.candidates(), puncher.role());
     let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move { drive(inner, session, &mut puncher, tx).await });
+    let me = inner.clone();
+    inner.spawn(async move {
+        drive(me, session, &mut puncher, tx, permit).await;
+    });
     rx.await.ok()?
 }
 
@@ -44,6 +56,7 @@ async fn drive(
     session: SessionId,
     puncher: &mut Puncher,
     done: oneshot::Sender<Option<Route>>,
+    mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let (tx, mut packets) = mpsc::channel(256);
     inner.sessions.lock().unwrap().insert(session, tx);
@@ -70,6 +83,11 @@ async fn drive(
                 Some(route) => {
                     let _ = done.take().expect("只完成一次").send(route);
                     linger_until = Some(now + LINGER);
+                    if permit.take().is_some() {
+                        let postponed = std::mem::take(&mut *inner.postponed.lock().unwrap());
+                        let peers = postponed.iter().filter_map(|id| inner.existing_peer(id));
+                        peers.for_each(|p| p.on_reachable());
+                    }
                 }
                 None => {
                     let actions = puncher.tick(now);

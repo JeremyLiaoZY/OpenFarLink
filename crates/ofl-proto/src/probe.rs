@@ -48,6 +48,11 @@ pub fn peek_session(data: &[u8]) -> Option<SessionId> {
     (data.len() == PACKET_LEN && data[1] == VERSION).then(|| data[2..18].try_into().unwrap())
 }
 
+/// 仅读取会话 ID 和事务 ID。此时内容尚未验证。
+pub fn peek(data: &[u8]) -> Option<(SessionId, u64)> {
+    Some((peek_session(data)?, u64::from_be_bytes(data[18..26].try_into().unwrap())))
+}
+
 impl Probe {
     pub fn encode(&self, key: &ProbeKey) -> [u8; PACKET_LEN] {
         let mut out = [0u8; PACKET_LEN];

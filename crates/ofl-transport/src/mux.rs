@@ -8,10 +8,13 @@ use std::{
     fmt,
     future::Future,
     io::{self, IoSliceMut},
-    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     task::{Context, Poll, Waker, ready},
 };
 
@@ -19,19 +22,37 @@ use bytes::Bytes;
 use noq::udp::{self, RecvMeta, UdpSocketState};
 use tokio::{io::Interest, net::UdpSocket, sync::mpsc};
 
+use ofl_identity::PublicKey;
 use ofl_proto::probe;
 
 pub type SockId = usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
-    Direct { sock: SockId, addr: SocketAddr },
-    Relay { id: u32 },
+    Direct {
+        sock: SockId,
+        addr: SocketAddr,
+    },
+    /// `id` 由 [`Mux::add_relay`] 分配，只在本机有意义。
+    Relay {
+        id: u32,
+        via: PublicKey,
+        member: bool,
+    },
 }
 
 impl Route {
     pub fn is_relay(&self) -> bool {
         matches!(self, Self::Relay { .. })
+    }
+
+    /// 优先级：直连、同网络设备转发、节点转发（设计文档 6.7）。
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::Direct { .. } => 0,
+            Self::Relay { member: true, .. } => 1,
+            Self::Relay { member: false, .. } => 2,
+        }
     }
 }
 
@@ -39,7 +60,8 @@ impl fmt::Display for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Direct { sock, addr } => write!(f, "直连 {addr}（套接字 {sock}）"),
-            Self::Relay { id } => write!(f, "转发通道 {id}"),
+            Self::Relay { via, member: true, .. } => write!(f, "经同网络设备 {via:?} 转发"),
+            Self::Relay { via, member: false, .. } => write!(f, "经节点 {via:?} 转发"),
         }
     }
 }
@@ -58,14 +80,63 @@ struct Phys {
     state: UdpSocketState,
 }
 
-/// 虚拟地址数量上限。陌生来源也会占用条目，正式实现需要回收。
-const MAX_ROUTES: usize = 65_536;
+/// 虚拟地址数量上限。陌生来源也会占用条目，超出时回收最久未使用的部分。
+const MAX_ROUTES: usize = 16_384;
 const MAX_INJECTED: usize = 4096;
+const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+struct Entry {
+    route: Route,
+    /// 最近一次使用的序号。
+    used: u64,
+    /// 由对方先发起时，从对方所用的本机地址回应。本机可能有多个地址，
+    /// 若交给系统选择，对方会因来源不符而丢弃。
+    reply_from: Option<IpAddr>,
+    incoming: bool,
+}
 
 #[derive(Default)]
 struct RouteTable {
     ids: HashMap<Route, u64>,
-    routes: Vec<Route>,
+    routes: HashMap<u64, Entry>,
+    next: u64,
+    clock: u64,
+}
+
+impl RouteTable {
+    /// `received_at` 为收到该来源的包时，对方所用的本机地址。
+    fn id(&mut self, route: Route, received_at: Option<IpAddr>) -> u64 {
+        self.clock += 1;
+        if let Some(id) = self.ids.get(&route) {
+            let entry = self.routes.get_mut(id).expect("两表一致");
+            entry.used = self.clock;
+            if entry.incoming && received_at.is_some() {
+                entry.reply_from = received_at;
+            }
+            return *id;
+        }
+        if self.routes.len() >= MAX_ROUTES {
+            self.evict();
+        }
+        // 编号不复用，旧连接不会错误地指向新路由
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(route, id);
+        let incoming = received_at.is_some();
+        self.routes.insert(id, Entry { route, used: self.clock, reply_from: received_at, incoming });
+        id
+    }
+
+    /// 正在使用的连接有持续的保活流量，不会被选中。
+    fn evict(&mut self) {
+        let mut ages: Vec<_> = self.routes.iter().map(|(id, e)| (e.used, *id)).collect();
+        ages.sort_unstable();
+        for (_, id) in &ages[..ages.len() / 4] {
+            if let Some(entry) = self.routes.remove(id) {
+                self.ids.remove(&entry.route);
+            }
+        }
+    }
 }
 
 pub struct Mux {
@@ -73,6 +144,7 @@ pub struct Mux {
     next_sock: Mutex<SockId>,
     routes: Mutex<RouteTable>,
     relays: RwLock<HashMap<u32, mpsc::Sender<Bytes>>>,
+    next_relay: AtomicU32,
     injected: Mutex<VecDeque<(SocketAddr, Bytes)>>,
     recv_waker: Mutex<Option<Waker>>,
     probes: mpsc::Sender<ProbeIn>,
@@ -94,8 +166,16 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         s.set_only_v6(true)?;
     }
     s.set_nonblocking(true)?;
+    // 系统默认值较小，突发流量时容易丢包。超过系统上限时按上限设置
+    let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = s.set_send_buffer_size(SOCKET_BUFFER);
     s.bind(&addr.into())?;
     Ok(s.into())
+}
+
+fn route_id(virt: SocketAddr) -> Option<u64> {
+    let SocketAddr::V6(v6) = virt else { return None };
+    Some(u128::from(*v6.ip()) as u64)
 }
 
 impl Mux {
@@ -107,6 +187,7 @@ impl Mux {
             next_sock: Default::default(),
             routes: Default::default(),
             relays: Default::default(),
+            next_relay: Default::default(),
             injected: Default::default(),
             recv_waker: Default::default(),
             probes,
@@ -164,43 +245,44 @@ impl Mux {
     }
 
     /// 取得某条路由的虚拟地址，供 `connect` 和 `open_path` 使用。
-    pub fn virt(&self, route: Route) -> Option<SocketAddr> {
-        let mut t = self.routes.lock().unwrap();
-        let id = match t.ids.get(&route) {
-            Some(id) => *id,
-            None if t.routes.len() >= MAX_ROUTES => return None,
-            None => {
-                let id = t.routes.len() as u64;
-                t.routes.push(route);
-                t.ids.insert(route, id);
-                id
-            }
-        };
+    pub fn virt(&self, route: Route) -> SocketAddr {
+        self.virt_at(route, None)
+    }
+
+    fn virt_at(&self, route: Route, received_at: Option<IpAddr>) -> SocketAddr {
+        let id = self.routes.lock().unwrap().id(route, received_at);
         let ip = Ipv6Addr::from((0xfdff_6f66_6c00_0000u128 << 64) | id as u128);
-        Some(SocketAddrV6::new(ip, 1, 0, 0).into())
+        SocketAddrV6::new(ip, 1, 0, 0).into()
     }
 
     pub fn route_of(&self, virt: SocketAddr) -> Option<Route> {
-        let SocketAddr::V6(v6) = virt else { return None };
-        let id = u128::from(*v6.ip()) as u64;
-        self.routes.lock().unwrap().routes.get(id as usize).copied()
+        self.routes.lock().unwrap().routes.get(&route_id(virt)?).map(|e| e.route)
     }
 
-    pub fn add_relay(&self, id: u32, tx: mpsc::Sender<Bytes>) {
+    /// 网络变化后，原来的本机地址可能已不适用，改由系统选择，直到再次收到对方的包。
+    pub fn network_changed(&self) {
+        self.routes.lock().unwrap().routes.values_mut().for_each(|e| e.reply_from = None);
+    }
+
+    /// 登记一条转发通道，发往它的包会交给 `tx`。
+    pub fn add_relay(&self, via: PublicKey, member: bool, tx: mpsc::Sender<Bytes>) -> Route {
+        let id = self.next_relay.fetch_add(1, Ordering::Relaxed);
         self.relays.write().unwrap().insert(id, tx);
+        Route::Relay { id, via, member }
     }
 
-    pub fn remove_relay(&self, id: u32) {
-        self.relays.write().unwrap().remove(&id);
+    pub fn remove_relay(&self, route: Route) {
+        if let Route::Relay { id, .. } = route {
+            self.relays.write().unwrap().remove(&id);
+        }
     }
 
     /// 把经转发收到的 QUIC 包交给 noq。
-    pub fn inject(&self, relay: u32, data: Bytes) {
-        let route = Route::Relay { id: relay };
+    pub fn inject(&self, route: Route, data: Bytes) {
         if self.is_blocked(&route) {
             return;
         }
-        let Some(virt) = self.virt(route) else { return };
+        let virt = self.virt(route);
         let mut q = self.injected.lock().unwrap();
         if q.len() < MAX_INJECTED {
             q.push_back((virt, data));
@@ -246,13 +328,12 @@ impl Mux {
                     let _ = self.probes.try_send(ProbeIn { sock, from, data: Bytes::copy_from_slice(p) });
                 }
             });
-            meta.dst_ip = None;
-            match self.virt(route) {
-                Some(virt) if !blocked && meta.len > 0 => {
-                    meta.addr = virt;
-                    any = true;
-                }
-                _ => meta.len = 0,
+            let received_at = meta.dst_ip.take();
+            if blocked {
+                meta.len = 0;
+            } else if meta.len > 0 {
+                meta.addr = self.virt_at(route, received_at);
+                any = true;
             }
         }
         any
@@ -384,14 +465,17 @@ impl noq::UdpSender for MuxSender {
         t: &udp::Transmit<'_>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(route) = self.mux.route_of(t.destination) else {
-            return Poll::Ready(Ok(()));
-        };
+        let id = route_id(t.destination);
+        let found = id.and_then(|id| {
+            let table = self.mux.routes.lock().unwrap();
+            table.routes.get(&id).map(|e| (e.route, e.reply_from))
+        });
+        let Some((route, reply_from)) = found else { return Poll::Ready(Ok(())) };
         if self.mux.is_blocked(&route) {
             return Poll::Ready(Ok(()));
         }
         match route {
-            Route::Relay { id } => {
+            Route::Relay { id, .. } => {
                 if let Some(tx) = self.mux.relays.read().unwrap().get(&id) {
                     for seg in t.contents.chunks(t.segment_size.unwrap_or(t.contents.len()).max(1)) {
                         let _ = tx.try_send(Bytes::copy_from_slice(seg));
@@ -401,17 +485,22 @@ impl noq::UdpSender for MuxSender {
             }
             Route::Direct { sock, addr } => {
                 let Some(phys) = self.mux.phys(sock) else { return Poll::Ready(Ok(())) };
-                let out = udp::Transmit {
+                let mut out = udp::Transmit {
                     destination: addr,
                     ecn: t.ecn,
                     contents: t.contents,
                     segment_size: t.segment_size,
-                    src_ip: None,
+                    src_ip: reply_from,
                 };
                 loop {
                     match phys.io.try_io(Interest::WRITABLE, || phys.state.try_send((&phys.io).into(), &out))
                     {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        // 该本机地址可能刚刚消失
+                        Err(_) if out.src_ip.is_some() => {
+                            out.src_ip = None;
+                            continue;
+                        }
                         Err(e) => {
                             tracing::trace!("发送到 {addr} 失败：{e}");
                             return Poll::Ready(Ok(()));
@@ -462,10 +551,22 @@ mod tests {
         let (mux, _rx) = Mux::bind(&["127.0.0.1:0".parse().unwrap()]).unwrap();
         let a = Route::Direct { sock: 0, addr: "1.1.1.1:1".parse().unwrap() };
         let b = Route::Direct { sock: 1, addr: "1.1.1.1:1".parse().unwrap() };
-        let c = Route::Relay { id: 7 };
+        let (tx, _rx2) = mpsc::channel(1);
+        let c = mux.add_relay(PublicKey::from_bytes([7; 32]), false, tx);
         for r in [a, b, c, a] {
-            assert_eq!(mux.route_of(mux.virt(r).unwrap()), Some(r));
+            assert_eq!(mux.route_of(mux.virt(r)), Some(r));
         }
         assert_ne!(mux.virt(a), mux.virt(b));
+        // 大量陌生来源不会耗尽条目，也不会影响正在使用的路由
+        let old = Route::Direct { sock: 0, addr: "2.2.2.2:2".parse().unwrap() };
+        let (virt_a, virt_old) = (mux.virt(a), mux.virt(old));
+        for i in 0..MAX_ROUTES as u32 * 2 {
+            let ip = std::net::Ipv4Addr::from(0x0300_0000 + i);
+            mux.virt(Route::Direct { sock: 0, addr: (ip, 9).into() });
+            mux.virt(a);
+        }
+        assert_eq!(mux.route_of(virt_a), Some(a));
+        assert_eq!(mux.route_of(virt_old), None);
+        assert!(mux.routes.lock().unwrap().routes.len() <= MAX_ROUTES);
     }
 }

@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use noq::{
     ClientConfig, Connection, Endpoint, EndpointConfig, PathId, ServerConfig, TokioRuntime, TransportConfig,
     crypto::rustls::HandshakeData,
@@ -24,7 +24,6 @@ const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
 pub struct Transport {
     pub mux: Arc<Mux>,
     endpoint: Endpoint,
-    key: SecretKey,
     config: Arc<TransportConfig>,
 }
 
@@ -40,11 +39,10 @@ fn transport_config() -> TransportConfig {
 }
 
 impl Transport {
-    /// `accept` 为空时不接受传入连接。
+    /// `accept` 为接受的协议及其使用的密钥，为空时不接受传入连接。
     pub fn bind(
-        key: SecretKey,
         addrs: &[SocketAddr],
-        accept: &[&[u8]],
+        accept: &[(&[u8], &SecretKey)],
     ) -> anyhow::Result<(Self, mpsc::Receiver<ProbeIn>)> {
         let (mux, probes) = Mux::bind(addrs).context("绑定 UDP 端口失败")?;
         let config = Arc::new(transport_config());
@@ -54,7 +52,7 @@ impl Transport {
         let server = match accept {
             [] => None,
             _ => {
-                let mut s = ServerConfig::with_crypto(Arc::new(tls::server(&key, accept)?));
+                let mut s = ServerConfig::with_crypto(Arc::new(tls::server(accept)?));
                 s.transport_config(config.clone());
                 Some(s)
             }
@@ -65,22 +63,19 @@ impl Transport {
             Box::new(MuxSocket::new(mux.clone())),
             Arc::new(TokioRuntime),
         )?;
-        Ok((Self { mux, endpoint, key, config }, probes))
+        Ok((Self { mux, endpoint, config }, probes))
     }
 
-    pub fn public_key(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    /// 经指定路由连接，并确认对方持有 `expected` 密钥。
+    /// 经指定路由连接，出示 `key`，并确认对方持有 `expected` 密钥。
     pub async fn connect(
         &self,
+        key: &SecretKey,
         route: Route,
         expected: PublicKey,
         alpn: &[u8],
     ) -> anyhow::Result<Connection> {
-        let virt = self.mux.virt(route).ok_or_else(|| anyhow!("地址表已满"))?;
-        let mut cfg = ClientConfig::new(Arc::new(tls::client(&self.key, expected, alpn)?));
+        let virt = self.mux.virt(route);
+        let mut cfg = ClientConfig::new(Arc::new(tls::client(key, expected, alpn)?));
         cfg.transport_config(self.config.clone());
         let connecting = self.endpoint.connect_with(cfg, virt, "openfarlink")?;
         Ok(tokio::time::timeout(CONNECT_TIMEOUT, connecting).await.context("QUIC 握手超时")??)
@@ -114,4 +109,25 @@ pub fn alpn(conn: &Connection) -> Option<Vec<u8>> {
 /// 连接建立时使用的路由。
 pub fn remote_route(mux: &Mux, conn: &Connection) -> Option<Route> {
     mux.route_of(conn.path(PathId::ZERO)?.remote_address().ok()?)
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    /// 监听方有多个地址时，从对方所用的地址回应。Windows 不允许以 127.0.0.2 为来源，因此不测试。
+    #[tokio::test]
+    async fn replies_from_the_contacted_address() {
+        let (server, client) = (SecretKey::generate(), SecretKey::generate());
+        let any = ["0.0.0.0:0".parse().unwrap()];
+        let (listener, _probes) = Transport::bind(&any, &[(b"test", &server)]).unwrap();
+        let (dialer, _probes) = Transport::bind(&any, &[]).unwrap();
+        let addr = (std::net::Ipv4Addr::new(127, 0, 0, 2), listener.mux.socket_addr(0).unwrap().port());
+        let route = Route::Direct { sock: 0, addr: addr.into() };
+        let connect = dialer.connect(&client, route, server.public(), b"test");
+        let accept = async { listener.accept().await.unwrap().await };
+        let (connected, accepted) = tokio::join!(connect, accept);
+        connected.unwrap();
+        accepted.unwrap();
+    }
 }

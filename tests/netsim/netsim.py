@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""在隔离的网络命名空间中模拟公网和 NAT，验证 ofld 的端到端行为。
+"""在隔离的网络命名空间中模拟公网和 NAT，验证 ofld 与 ofl 的端到端行为。
 
-    sudo python3 tests/netsim/netsim.py <ofld 路径> [场景名...]
+    sudo python3 tests/netsim/netsim.py <ofld 所在目录> [场景名...]
 
 需要 root 和 Python 3.12 以上，不需要 nft 或 iptables，也不改动主机网络。
 每台设备的默认路由指向一个 TUN，由本程序读取数据包、执行 NAT 并转交，
@@ -12,10 +12,12 @@ NAT 一律使用最严格的过滤：只接收曾经发送过的地址和端口�
 
 import fcntl
 import heapq
+import json
 import os
 import random
 import re
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -25,9 +27,7 @@ import threading
 import time
 
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 0x0001, 0x1000
-HELPER = "203.0.113.10"
-HOSTS = {"a": ("192.168.1.2", "198.51.100.1"), "b": ("192.168.2.2", "198.51.100.2")}
-VIRTUAL = {"a": "10.66.0.1", "b": "10.66.0.2"}
+PASSWORD = "node-secret"
 
 
 def sh(cmd):
@@ -38,16 +38,20 @@ def ns(name):
     return f"oflsim-{name}"
 
 
-def open_tun(name, ip):
+def in_ns(name, *cmd):
+    return ["ip", "netns", "exec", ns(name), *cmd]
+
+
+def open_tun(name, dev, ip, gateway):
     """在命名空间内创建 TUN，返回的描述符可在命名空间外使用。"""
     home = os.open("/proc/self/ns/net", os.O_RDONLY)
     target = os.open(f"/var/run/netns/{ns(name)}", os.O_RDONLY)
     os.setns(target, os.CLONE_NEWNET)
     try:
         fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
-        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", b"wan0", IFF_TUN | IFF_NO_PI))
-        sh(f"ip link set lo up && ip addr add {ip}/32 dev wan0 && ip link set wan0 mtu 1500 up "
-           "&& ip route add default dev wan0")
+        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", dev.encode(), IFF_TUN | IFF_NO_PI))
+        sh(f"ip link set lo up && ip addr add {ip}/24 dev {dev} && ip link set {dev} mtu 1500 up "
+           f"&& ip route replace default via {gateway} dev {dev} onlink")
     finally:
         os.setns(home, os.CLONE_NEWNET)
         os.close(home)
@@ -61,122 +65,210 @@ def checksum(header):
     return ~(total + (total >> 16)) & 0xFFFF
 
 
+def udp(src, dst, data):
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28 + len(data), 0, 0, 64, 17, 0,
+                       socket.inet_aton(src[0]), socket.inet_aton(dst[0]))
+    head = head[:10] + struct.pack("!H", checksum(head)) + head[12:]
+    return head + struct.pack("!HHHH", src[1], dst[1], 8 + len(data), 0) + data
+
+
 class Nat:
-    def __init__(self, public, varying):
-        self.public, self.varying = public, varying
-        self.out, self.back, self.allowed = {}, {}, set()
+    """mapping：stable 为稳定映射，varying 为无规律的变化映射，整数为每次新建映射时端口的增量。"""
+
+    def __init__(self, public, mapping="stable", portmap=False):
+        self.public, self.mapping, self.portmap = public, mapping, portmap
+        self.lifetime = None
+        self.reset()
+
+    def reset(self):
+        self.out, self.back, self.allowed, self.mapped = {}, {}, set(), {}
+        self.used = {}
+        self.next = random.randint(20000, 50000)
 
     def outbound(self, src, dst):
-        key = (src, dst if self.varying else None)
+        for external, (inner, _) in self.mapped.items():
+            if inner == src:
+                return (self.public, external)
+        self.expire()
+        stable = self.mapping == "stable"
+        key = (src, None if stable else dst)
         if key not in self.out:
             port = src[1]
-            while self.varying or port in self.back:
-                port = random.randint(1024, 65535)
+            while not stable or port in self.back:
+                if isinstance(self.mapping, int):
+                    # 偶尔有其他流量占用端口
+                    self.next += self.mapping * random.choice([1] * 9 + [2])
+                    port = self.next
+                else:
+                    port = random.randint(1024, 65535)
                 if port not in self.back:
                     break
             self.out[key], self.back[port] = port, src
         port = self.out[key]
+        self.used[port] = time.monotonic()
         self.allowed.add((port, dst))
         return (self.public, port)
 
+    def expire(self):
+        if self.lifetime is None:
+            return
+        for port in [p for p, t in self.used.items() if time.monotonic() - t > self.lifetime]:
+            del self.used[port], self.back[port]
+            self.out = {k: p for k, p in self.out.items() if p != port}
+            self.allowed = {a for a in self.allowed if a[0] != port}
+
     def inbound(self, src, port):
+        self.expire()
+        if port in self.mapped:
+            return self.mapped[port][0]
         return self.back.get(port) if (port, src) in self.allowed else None
+
+    def pmp(self, src, data):
+        """NAT-PMP（RFC 6886）：查询公网地址，以及映射 UDP 端口。"""
+        if data[:2] == b"\0\0":
+            return struct.pack("!BBHI4s", 0, 128, 0, 1, socket.inet_aton(self.public))
+        if len(data) >= 12 and data[:2] == b"\0\1":
+            inner, wanted, life = struct.unpack("!HHI", data[4:12])
+            external = wanted or 40000
+            if life == 0:
+                self.mapped = {e: v for e, v in self.mapped.items() if v[0] != (src[0], inner)}
+            else:
+                self.mapped[external] = ((src[0], inner), life)
+            return struct.pack("!BBHIHHI", 0, 129, 0, 1, inner, external, life)
+        return None
+
+
+class Host:
+    """nat 为空表示直接位于公网。lan 相同的设备处于同一局域网。"""
+
+    def __init__(self, ip, nat=None, lan=None):
+        self.ip, self.nat, self.lan = ip, nat, lan
+        self.gateway = ip.rsplit(".", 1)[0] + ".1"
 
 
 class Internet(threading.Thread):
-    def __init__(self, nats, delay=0.015, loss=0.0):
+    def __init__(self, hosts, delay=0.015, loss=0.0, mtu=1500):
         super().__init__(daemon=True)
-        self.delay, self.loss, self.cut_direct, self.running = delay, loss, False, True
-        self.fds = {"helper": open_tun("helper", HELPER)}
-        self.nats = {}
-        for name, varying in nats.items():
-            private, public = HOSTS[name]
-            self.fds[name] = open_tun(name, private)
-            self.nats[name] = Nat(public, varying)
-        self.owner = {HELPER: "helper"} | {HOSTS[n][1]: n for n in nats}
-        self.direct = self.relayed = 0
+        self.delay, self.loss, self.mtu, self.running = delay, loss, mtu, True
+        self.blocked, self.capture, self.lock = set(), None, threading.Lock()
+        self.links = {}
+        for name, host in hosts.items():
+            self.attach(name, host, "wan0")
+        self.traffic = {}
+
+    def attach(self, name, host, dev):
+        fd = open_tun(name, dev, host.ip, host.gateway)
+        with self.lock:
+            self.links[fd] = (name, host)
+
+    def detach(self, name, host):
+        with self.lock:
+            for fd in [fd for fd, (n, h) in self.links.items() if n == name and h is host]:
+                del self.links[fd]
+                os.close(fd)
+
+    def block(self, a, b, blocked=True):
+        pair = frozenset((a, b))
+        self.blocked.add(pair) if blocked else self.blocked.discard(pair)
 
     def run(self):
-        names = {fd: name for name, fd in self.fds.items()}
         queue, n = [], 0
         while self.running:
             wait = max(0, queue[0][0] - time.monotonic()) if queue else 0.1
-            for fd in select.select(list(names), [], [], min(wait, 0.1))[0]:
+            with self.lock:
+                links = dict(self.links)
+            try:
+                ready = select.select(list(links), [], [], min(wait, 0.1))[0]
+            except (OSError, ValueError):
+                continue
+            for fd in ready:
                 for _ in range(64):
                     try:
                         packet = os.read(fd, 65536)
                     except OSError:
                         break
-                    routed = self.route(names[fd], bytearray(packet))
-                    if routed and random.random() >= self.loss:
-                        n += 1
-                        heapq.heappush(queue, (time.monotonic() + self.delay, n, *routed))
+                    for delay, target, out in self.route(links, fd, packet):
+                        if random.random() >= self.loss:
+                            n += 1
+                            heapq.heappush(queue, (time.monotonic() + delay, n, target, out))
             while queue and queue[0][0] <= time.monotonic():
                 _, _, fd, packet = heapq.heappop(queue)
                 try:
                     os.write(fd, packet)
                 except OSError:
                     pass
-        for fd in self.fds.values():
+        for fd in list(self.links):
             os.close(fd)
 
-    def route(self, name, p):
-        if len(p) < 28 or p[0] != 0x45 or p[9] != 17:
-            return None
+    def route(self, links, fd, p):
+        if not 28 <= len(p) <= self.mtu or p[0] != 0x45 or p[9] != 17:
+            return []
+        name, host = links[fd]
         src = (socket.inet_ntoa(p[12:16]), int.from_bytes(p[20:22]))
         dst = (socket.inet_ntoa(p[16:20]), int.from_bytes(p[22:24]))
-        target = self.owner.get(dst[0])
-        if target is None:
-            return None
-        between_devices = "helper" not in (name, target)
-        if between_devices and self.cut_direct:
-            return None
-        if name in self.nats:
-            src = self.nats[name].outbound(src, dst)
-        if target in self.nats:
-            dst = self.nats[target].inbound(src, dst[1])
-            if dst is None:
-                return None
-        if between_devices:
-            self.direct += 1
-        p[12:16], p[16:20] = socket.inet_aton(src[0]), socket.inet_aton(dst[0])
-        p[20:24] = struct.pack("!HH", src[1], dst[1])
-        p[26:28] = b"\0\0"  # IPv4 的 UDP 校验和可省略
-        p[10:12] = b"\0\0"
-        p[10:12] = struct.pack("!H", checksum(p[:20]))
-        return self.fds[target], bytes(p)
+        data = bytes(p[28:])
+        if self.capture is not None:
+            self.capture.append((name, src, dst, data))
+        if src[0] != host.ip:
+            return []
+        # 同一局域网内直接到达，包括组播
+        if host.lan:
+            near = [(f, n) for f, (n, h) in links.items() if h.lan == host.lan and f != fd]
+            multicast = 224 <= int(dst[0].split(".")[0]) < 240
+            hits = [(0.001, f, bytes(p)) for f, n in near
+                    if (multicast or links[f][1].ip == dst[0]) and frozenset((n, name)) not in self.blocked]
+            if hits or multicast:
+                return hits
+        if dst == (host.gateway, 5351) and host.nat and host.nat.portmap:
+            reply = host.nat.pmp(src, data)
+            return [(0.001, fd, udp(dst, src, reply))] if reply else []
+        if host.nat:
+            src = host.nat.outbound(src, dst)
+        for f, (n, h) in links.items():
+            if (h.nat.public if h.nat else h.ip) != dst[0]:
+                continue
+            to = h.nat.inbound(src, dst[1]) if h.nat else dst
+            if to is None or to[0] != h.ip or frozenset((n, name)) in self.blocked:
+                continue
+            pair = frozenset((n, name))
+            self.traffic[pair] = self.traffic.get(pair, 0) + 1
+            return [(self.delay, f, udp(src, to, data))]
+        return []
+
+
+def home(i, mapping="stable", **nat):
+    return Host(f"192.168.{i}.2", Nat(f"198.51.100.{i}", mapping, **nat))
 
 
 class Lab:
-    def __init__(self, ofld, a, b, **net):
-        self.ofld, self.nats, self.net_args = ofld, {"a": a, "b": b}, net
-        self.procs, self.logs = {}, {}
+    """默认有一个公网节点 helper，凭口令使用。"""
+
+    def __init__(self, bins, *, public=None, relay=True, settings=None, args=None, **kw):
+        net = {k: kw.pop(k) for k in ("delay", "loss", "mtu") if k in kw}
+        self.bins, self.devices, self.relay = bins, kw, relay
+        self.public = {"helper": Host("203.0.113.10")} if public is None else public
+        self.net_args, self.settings, self.args = net, settings or {}, args or {}
+        self.procs, self.hosts = {}, self.public | self.devices
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
-        for name in ("helper", "a", "b"):
-            sh(f"ip netns add {ns(name)}")
-        self.net = Internet(self.nats, **self.net_args)
-        self.net.start()
-        ids = {n: subprocess.check_output([self.ofld, "keygen", self.path(n)], text=True).strip()
-               for n in ("helper", "a", "b")}
-        self.ids = ids
-        self.run("helper", "--listen", "0.0.0.0:7000", "--relay")
-        home = f"{ids['helper']}@{HELPER}:7000"
-        for me, other in (("a", "b"), ("b", "a")):
-            self.run(me, "--home", home, "--peer", f"{ids[other]}={VIRTUAL[other]}", "--address",
-                     f"{VIRTUAL[me]}/24")
+        try:
+            for name in self.hosts:
+                sh(f"ip netns add {ns(name)}")
+            self.net = self.connect()
+            self.net.start()
+            for name in self.hosts:
+                self.start(name)
+            if "helper" in self.public:
+                self.ofl("helper", "set", "node-password", PASSWORD)
+                self.ofl("helper", "set", "relay-members", "on" if self.relay else "off")
+        except BaseException:
+            self.__exit__(True)
+            raise
         return self
 
-    def path(self, name):
-        return os.path.join(self.dir.name, name)
-
-    def run(self, name, *args):
-        log = open(self.path(name + ".log"), "w")
-        self.logs[name] = log.name
-        cmd = ["ip", "netns", "exec", ns(name), self.ofld, "run", "--no-ipv6", "--key", self.path(name), *args]
-        env = os.environ | {"NO_COLOR": "1"}
-        self.procs[name] = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+    def connect(self):
+        return Internet(self.hosts, **self.net_args)
 
     def __exit__(self, kind, *_):
         for p in self.procs.values():
@@ -185,45 +277,141 @@ class Lab:
             p.wait()
         self.net.running = False
         self.net.join()
-        for name in ("helper", "a", "b"):
+        for name in self.hosts:
             subprocess.run(["ip", "netns", "del", ns(name)], check=False)
         if kind:
-            for name in self.logs:
+            for name in self.hosts:
                 print(f"--- {name} 日志\n{self.log(name)}")
         self.dir.cleanup()
 
+    def path(self, name):
+        return os.path.join(self.dir.name, name)
+
+    def start(self, name):
+        """已有状态时相当于重启。"""
+        host = self.hosts[name]
+        args = ["--state-dir", self.path(name), "--socket", self.path(name + ".sock"), "--no-ipv6"]
+        args += ["--public-only", "--port", "7000"] if name in self.public else []
+        args += self.args.get(name, [])
+        # 测试地址属于保留网段，需要显式允许
+        args += ["--allow-private"]
+        log = open(self.path(name + ".log"), "a")
+        env = os.environ | {"NO_COLOR": "1"}
+        os.makedirs(self.path(name), exist_ok=True)
+        settings = os.path.join(self.path(name), "settings.json")
+        if not os.path.exists(settings):
+            values = {"device_name": f"device-{name}", "assist_strangers": False} | self.settings.get(name, {})
+            with open(settings, "w") as f:
+                json.dump(values, f)
+        self.procs[name] = subprocess.Popen(
+            in_ns(name, os.path.join(self.bins, "ofld"), "run", *args), stdout=log, stderr=log, env=env)
+        self.until(f"{name} 启动", 10, lambda: os.path.exists(self.path(name + ".sock")))
+        assert host
+
+    def stop(self, name):
+        p = self.procs.pop(name)
+        p.terminate()
+        p.wait()
+
     def log(self, name):
-        with open(self.logs[name]) as f:
-            return f.read()
+        try:
+            with open(self.path(name + ".log")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
 
-    def wait(self, kind, limit):
-        """等待双方都使用指定类型的路径，返回用时。"""
+    def ofl(self, name, *args, ok=True, stdin=None):
+        cmd = [os.path.join(self.bins, "ofl"), "--socket", self.path(name + ".sock"), *args]
+        r = subprocess.run(cmd, capture_output=True, text=True, input=stdin)
+        assert (r.returncode == 0) == ok, f"ofl {args}：{r.stdout}{r.stderr}"
+        return r.stdout.strip() if ok else r.stderr.strip()
+
+    def status(self, name):
+        return json.loads(self.ofl(name, "status", "--json"))
+
+    def node(self, name="helper", password=PASSWORD):
+        host, assist = self.hosts[name], self.status(name)["assist"]
+        ip = host.nat.public if host.nat else host.ip
+        return f"{assist['node']}@{ip}:{assist['port']}" + (f"#{password}" if password else "")
+
+    def until(self, what, limit, check):
         start = time.monotonic()
-        while time.monotonic() - start < limit:
-            states = [re.findall(r"设备 \w+：(直连|转发|未连接)", self.log(n)) for n in "ab"]
-            if all(s and s[-1] == kind for s in states):
-                return time.monotonic() - start
+        while not check():
+            if time.monotonic() - start > limit:
+                detail = {n: [(m["name"], m["path"], m["reason"]) for w in self.status(n)["networks"]
+                              for m in w["members"] if not m["me"]] for n in self.devices if n in self.procs}
+                raise AssertionError(f"{limit} 秒内未达到“{what}”：{detail}")
             time.sleep(0.1)
-        raise AssertionError(f"{limit} 秒内没有进入{kind}状态：{[s[-3:] for s in states]}")
+        return time.monotonic() - start
 
-    def ping(self, count=20, interval=0.05, size=56):
-        out = subprocess.run(["ip", "netns", "exec", ns("a"), "ping", "-n", "-q", "-c", str(count), "-i",
-                              str(interval), "-s", str(size), "-W", "2", VIRTUAL["b"]],
-                             capture_output=True, text=True).stdout
+    def create(self, admin, network="homenet"):
+        self.ofl(admin, "create", network)
+        if "helper" in self.public:
+            self.ofl(admin, "node", "add", "-n", network, self.node())
+
+    def join(self, admin, guest, network="homenet"):
+        link = ""
+
+        def invite():
+            nonlocal link
+            r = subprocess.run([os.path.join(self.bins, "ofl"), "--socket", self.path(admin + ".sock"), "invite",
+                                "-n", network], capture_output=True, text=True)
+            link = r.stdout.split("\n")[0]
+            return r.returncode == 0
+
+        self.until(f"{admin} 能生成邀请", 30, invite)
+        self.ofl(guest, "join", "--no-wait", link)
+        mark = self.status(guest)["fingerprint"]
+        self.until(f"{admin} 收到 {guest} 的申请", 30, lambda: any(
+            r["fingerprint"] == mark for n in self.status(admin)["networks"] for r in n["requests"]))
+        self.ofl(admin, "approve", mark)
+        self.until(f"{guest} 加入", 30, lambda: any(
+            n["name"] == network and n["standing"] == "member" and n["interface"]
+            for n in self.status(guest)["networks"]))
+        return link
+
+    def member(self, at, other, network="homenet"):
+        for n in self.status(at)["networks"]:
+            for m in n["members"]:
+                if n["name"] == network and m["name"] == f"device-{other}":
+                    return m
+        return None
+
+    def ip(self, name, network="homenet", key="ipv4"):
+        return self.member(name, name, network)[key]
+
+    def wait(self, a, b, kind, limit, network="homenet"):
+        """等待双方都使用指定类型的路径，返回用时。"""
+
+        def ready():
+            paths = [(self.member(x, y, network) or {}).get("path") or "" for x, y in ((a, b), (b, a))]
+            return all(kind in p for p in paths)
+
+        return self.until(f"{a} 与 {b} {kind}", limit, ready)
+
+    def ping(self, a, b, count=20, interval=0.05, size=56, network="homenet", key="ipv4"):
+        out = subprocess.run(in_ns(a, "ping", "-n", "-q", "-c", str(count), "-i", str(interval), "-s", str(size),
+                                   "-W", "2", self.ip(b, network, key)), capture_output=True, text=True).stdout
         got = int(re.search(r"(\d+) received", out).group(1))
         rtt = re.search(r"= [\d.]+/([\d.]+)/", out)
         return got, float(rtt.group(1)) if rtt else None
 
-    def expect_ping(self, label):
-        for size in (56, 1252):  # 第二种正好填满 1280 字节的 MTU
-            got, rtt = self.ping(size=size)
-            assert got >= 19, f"{label}：{size} 字节 ping 只收到 {got}/20"
-            print(f"  ping（{size} 字节）：{got}/20，平均 {rtt} ms")
+    def expect_ping(self, a, b, network="homenet"):
+        # 第二种正好填满 1280 字节的 MTU
+        for size, key in ((56, "ipv4"), (1252, "ipv4"), (56, "ipv6")):
+            got, rtt = self.ping(a, b, size=size, network=network, key=key)
+            assert got >= 19, f"{a}→{b}：{key} {size} 字节 ping 只收到 {got}/20"
+            print(f"  {a}→{b} ping（{key}，{size} 字节）：{got}/20，平均 {rtt} ms")
+
+    def tcp(self, a, b, seconds):
+        """在一条 TCP 连接上持续往返，返回对象的 finish() 给出次数和最长停顿。"""
+        return Session(self, a, b, seconds)
 
 
 ECHO = """
-import socket, sys, threading
+import socket, sys
 s = socket.create_server((sys.argv[1], 9000))
+print('ready', flush=True)
 c, _ = s.accept()
 c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 while d := c.recv(4096): c.sendall(d)
@@ -233,7 +421,7 @@ CLIENT = """
 import socket, sys, time
 c = socket.create_connection((sys.argv[1], 9000), timeout=5)
 c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-c.settimeout(20)
+c.settimeout(40)
 end, worst, n = time.monotonic() + float(sys.argv[2]), 0, 0
 while time.monotonic() < end:
     t = time.monotonic(); c.sendall(b'x' * 32)
@@ -245,89 +433,329 @@ print(f'{n} {worst:.2f}')
 """
 
 
-def stable_stable(ofld):
+class Session:
+    def __init__(self, lab, a, b, seconds):
+        ip = lab.ip(b)
+        self.server = subprocess.Popen(in_ns(b, "python3", "-c", ECHO, ip), stdout=subprocess.PIPE)
+        self.server.stdout.readline()
+        self.client = subprocess.Popen(in_ns(a, "python3", "-c", CLIENT, ip, str(seconds)),
+                                       stdout=subprocess.PIPE, text=True)
+
+    def finish(self, limit):
+        out = self.client.communicate(timeout=120)[0]
+        self.server.wait(timeout=5)
+        assert self.client.returncode == 0, "TCP 连接中断"
+        n, worst = out.split()
+        assert float(worst) < limit, f"停顿 {worst} 秒，过长"
+        print(f"  同一 TCP 连接完成 {n} 次往返，最长停顿 {worst} 秒")
+
+
+def pair(lab):
+    lab.create("a")
+    lab.join("a", "b")
+
+
+def stable_stable(bins):
     """双方都是稳定映射，应直接打通。"""
-    with Lab(ofld, a=False, b=False) as lab:
-        print(f"  直连用时 {lab.wait('直连', 10):.1f} 秒")
-        lab.expect_ping("直连")
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 10):.1f} 秒")
+        lab.expect_ping("a", "b")
 
 
-def varying_stable(ofld):
+def varying_stable(bins):
     """一方为变化映射（对称 NAT），需要端口碰撞。"""
-    with Lab(ofld, a=True, b=False) as lab:
-        print(f"  直连用时 {lab.wait('直连', 60):.1f} 秒")
+    with Lab(bins, a=home(1, "varying"), b=home(2)) as lab:
+        pair(lab)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 60):.1f} 秒")
         assert "端口碰撞" in lab.log("a") + lab.log("b"), "应使用端口碰撞"
-        lab.expect_ping("碰撞后直连")
+        lab.expect_ping("a", "b")
 
 
-def varying_varying(ofld):
-    """双方都是变化映射，只能转发。"""
-    with Lab(ofld, a=True, b=True) as lab:
-        print(f"  转发用时 {lab.wait('转发', 20):.1f} 秒")
-        lab.expect_ping("转发")
-        assert lab.net.direct == 0, "不应有直连流量"
+def varying_varying(bins):
+    """双方都是无规律的变化映射，经节点转发，并说明原因。"""
+    with Lab(bins, a=home(1, "varying"), b=home(2, "varying")) as lab:
+        pair(lab)
+        print(f"  转发用时 {lab.wait('a', 'b', '经节点', 20):.1f} 秒")
+        lab.expect_ping("a", "b")
+        assert frozenset("ab") not in lab.net.traffic, "不应有直连流量"
+        lab.until("说明原因", 20, lambda: any(
+            "BOTH_NAT_HARD" in (lab.member(x, y)["reason"] or "") for x, y in ("ab", "ba")))
 
 
-def lossy(ofld):
+def regular_ports(bins):
+    """双方都是变化映射，但端口递增，靠预测打通。"""
+    with Lab(bins, a=home(1, 1), b=home(2, 2)) as lab:
+        pair(lab)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 90):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
+def lossy(bins):
     """5% 丢包下仍能建立直连。"""
-    with Lab(ofld, a=False, b=False, loss=0.05) as lab:
-        print(f"  直连用时 {lab.wait('直连', 20):.1f} 秒")
-        got, _ = lab.ping(count=100)
+    with Lab(bins, a=home(1), b=home(2), loss=0.05) as lab:
+        pair(lab)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 20):.1f} 秒")
+        got, _ = lab.ping("a", "b", count=100)
         assert got >= 75, f"只收到 {got}/100"
         print(f"  ping：{got}/100（往返理论值约 90）")
 
 
-def failover(ofld):
+def failover(bins):
     """直连中断后改用转发，恢复后切回，期间 TCP 连接不断开。"""
-    with Lab(ofld, a=False, b=False) as lab:
-        lab.wait("直连", 10)
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
         time.sleep(1)
-        server = subprocess.Popen(["ip", "netns", "exec", ns("b"), "python3", "-c", ECHO, VIRTUAL["b"]])
-        time.sleep(0.5)
-        client = subprocess.Popen(["ip", "netns", "exec", ns("a"), "python3", "-c", CLIENT, VIRTUAL["b"], "25"],
-                                  stdout=subprocess.PIPE, text=True)
+        tcp = lab.tcp("a", "b", 25)
         time.sleep(3)
-        lab.net.cut_direct = True
-        print(f"  切换到转发用时 {lab.wait('转发', 15):.1f} 秒")
+        lab.net.block("a", "b")
+        print(f"  切换到转发用时 {lab.wait('a', 'b', '经节点', 15):.1f} 秒")
         time.sleep(3)
-        lab.net.cut_direct = False
-        print(f"  恢复直连用时 {lab.wait('直连', 40):.1f} 秒")
-        out = client.communicate(timeout=60)[0]
-        server.wait(timeout=5)
-        assert client.returncode == 0, "TCP 连接中断"
-        n, worst = out.split()
-        print(f"  同一 TCP 连接完成 {n} 次往返，最长停顿 {worst} 秒")
+        lab.net.block("a", "b", False)
+        print(f"  恢复直连用时 {lab.wait('a', 'b', '直连', 40):.1f} 秒")
+        tcp.finish(4)
 
 
-def steady(ofld):
+def steady(bins):
     """网络正常时，空闲和低流量下都不应离开直连。"""
-    with Lab(ofld, a=False, b=False) as lab:
-        lab.wait("直连", 10)
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
         time.sleep(60)
-        got, _ = lab.ping(count=60, interval=1)
+        got, _ = lab.ping("a", "b", count=60, interval=1)
         false_alarms = sum(lab.log(n).count("没有回应") for n in "ab")
         assert false_alarms == 0, f"网络正常，却误判中断 {false_alarms} 次"
         assert got == 60, f"ping 只收到 {got}/60"
         print("  空闲 60 秒、每秒 ping 一次持续 60 秒，均未误切换")
 
 
-SCENARIOS = {f.__name__: f for f in (stable_stable, varying_stable, varying_varying, lossy, steady, failover)}
+def two_networks(bins):
+    """四台设备、两个网络，a 同时加入两者，网络互相隔离。"""
+    with Lab(bins, a=home(1), b=home(2), c=home(3), d=home(4)) as lab:
+        lab.create("a", "homenet")
+        lab.create("c", "worknet")
+        lab.join("a", "b", "homenet")
+        lab.join("c", "a", "worknet")
+        lab.join("c", "d", "worknet")
+        for x, y, n in (("a", "b", "homenet"), ("a", "c", "worknet"), ("a", "d", "worknet"), ("c", "d", "worknet")):
+            lab.wait(x, y, "直连", 20, n)
+            got, _ = lab.ping(x, y, network=n)
+            assert got >= 19, f"{x}→{y}：{got}/20"
+        target = lab.ip("d", "worknet")
+        out = subprocess.run(in_ns("b", "ping", "-c", "3", "-i", "0.2", "-W", "1", target), capture_output=True, text=True)
+        assert "0 received" in out.stdout, "b 不应能访问另一个网络"
+        # b 强行把另一网络的包送入隧道，a 不应代为转交
+        dev = lab.status("b")["networks"][0]["interface"]
+        sh(f"ip netns exec {ns('b')} ip route add {target}/32 dev {dev}")
+        out = subprocess.run(in_ns("b", "ping", "-c", "3", "-i", "0.2", "-W", "1", target), capture_output=True, text=True)
+        assert "0 received" in out.stdout, "网络之间应互相隔离"
+        assert [n["name"] for n in lab.status("b")["networks"]] == ["homenet"]
+        print("  同网络互通，不同网络不通")
+
+
+def coordinated_by_member(bins):
+    """公网节点停掉后，a、b 经共同连接的 c 协调建立直连。"""
+    with Lab(bins, relay=False, a=home(1), b=home(2), c=home(3)) as lab:
+        lab.net.block("a", "b")
+        lab.create("a")
+        lab.join("a", "b")
+        lab.join("a", "c")
+        lab.wait("a", "c", "直连", 20)
+        lab.wait("b", "c", "直连", 20)
+        lab.stop("helper")
+        time.sleep(3)
+        lab.net.block("a", "b", False)
+        print(f"  节点停止后，直连用时 {lab.wait('a', 'b', '直连', 90):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
+def relayed_by_member(bins):
+    """无法直连时经同网络设备转发，NAT 变好后自动切回直连。"""
+    with Lab(bins, relay=False, a=home(1, "varying"), b=home(2, "varying"), c=home(3),
+             settings={"c": {"relay_members": True}}) as lab:
+        lab.create("a")
+        lab.join("a", "b")
+        lab.join("a", "c")
+        print(f"  转发用时 {lab.wait('a', 'b', '经同网络设备', 90):.1f} 秒")
+        lab.expect_ping("a", "b")
+        for n in "ab":
+            lab.hosts[n].nat.mapping = "stable"
+            lab.hosts[n].nat.reset()
+        print(f"  NAT 变好后，切回直连用时 {lab.wait('a', 'b', '直连', 330):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
+def private(bins):
+    """抓包和公网节点的日志中，没有设备名、网络名和网络 ID。"""
+    os.environ["RUST_LOG"] = "trace"
+    try:
+        with Lab(bins, a=home(1, "varying"), b=home(2, "varying")) as lab:
+            lab.net.capture = []
+            pair(lab)
+            lab.wait("a", "b", "经节点", 30)
+            lab.expect_ping("a", "b")
+            secrets = ["homenet", "device-a", "device-b", lab.ip("a"), lab.ip("b")]
+            ids = [lab.status("a")["networks"][0]["id"], lab.status("a")["device"], lab.status("b")["device"]]
+            packets = [d for *_, d in lab.net.capture]
+            for s in secrets + ids:
+                forms = [s.encode()] + ([bytes.fromhex(s)] if s in ids else [])
+                assert not any(f in d for f in forms for d in packets), f"抓包中出现 {s}"
+            log = lab.log("helper")
+            assert len(log) > 1000, "应有详细日志"
+            for s in secrets + ids + [i[:8] for i in ids]:
+                assert s not in log, f"节点日志中出现 {s}"
+            print(f"  检查了 {len(packets)} 个包和 {len(log) // 1024} KB 日志")
+    finally:
+        del os.environ["RUST_LOG"]
+
+
+def restart(bins):
+    """设备突然断电后重启，能自动恢复连接。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
+        for victim in "ab":
+            lab.procs[victim].kill()
+            lab.procs[victim].wait()
+            os.remove(lab.path(victim + ".sock"))
+            lab.start(victim)
+            start = time.monotonic()
+            lab.until("重新连通", 60, lambda: lab.ping("a", "b", count=2, interval=0.2)[0] == 2)
+            print(f"  {victim} 重启后 {time.monotonic() - start:.1f} 秒恢复")
+
+
+def port_mapping(bins):
+    """双方 NAT 都难以打洞，但路由器支持 NAT-PMP，应能直连。"""
+    with Lab(bins, relay=False, a=home(1, "varying", portmap=True), b=home(2, "varying")) as lab:
+        pair(lab)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 60):.1f} 秒")
+        assert lab.hosts["a"].nat.mapped, "应已申请端口映射"
+        lab.expect_ping("a", "b")
+
+
+def local_network(bins):
+    """同一局域网的两台设备，在没有任何节点、地址也变化后，靠局域网发现重新连接。"""
+    nat = Nat("198.51.100.1")
+    with Lab(bins, a=Host("192.168.1.2", nat, "home"), b=Host("192.168.1.3", nat, "home")) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
+        assert "192.168.1." in lab.member("a", "b")["path"], "应使用局域网地址"
+        for n in ("helper", "a", "b"):
+            lab.stop(n)
+        time.sleep(1)
+        for n, ip in (("a", "192.168.1.12"), ("b", "192.168.1.13")):
+            lab.net.detach(n, lab.hosts[n])
+            lab.hosts[n] = Host(ip, nat, "home")
+            lab.net.attach(n, lab.hosts[n], "wan1")
+            lab.start(n)
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 30):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
+def public_nodes(bins):
+    """不指定自己的节点，只靠公共节点组网。种子节点停掉后仍能工作。"""
+    public = {f"p{i}": Host(f"203.0.{113 + i}.10") for i in range(3)}
+    quick = ["--publish-after", "0"]
+    with Lab(bins, public=public, a=home(1), b=home(2), c=home(3), args={n: quick for n in public}) as lab:
+        seed = lab.node("p0", password="")
+        for n in ("p1", "p2", "a", "b", "c"):
+            lab.ofl(n, "set", "seeds", seed)
+        lab.until("节点名单传播", 100, lambda: all(lab.status(n)["assist"]["known_nodes"] >= 3 for n in "abc"))
+        lab.create("a")
+        lab.join("a", "b")
+        print(f"  直连用时 {lab.wait('a', 'b', '直连', 20):.1f} 秒")
+        lab.stop("p0")
+        lab.join("a", "c")
+        print(f"  种子停止后，新设备直连用时 {lab.wait('a', 'c', '直连', 60):.1f} 秒")
+        lab.expect_ping("a", "c")
+        assert not any(n["relay"] for n in lab.status("a")["nodes"]), "公共节点不应转发"
+
+
+def switch_network(bins):
+    """从 Wi-Fi 换到有线：本机地址和公网地址都变化，TCP 连接不断开。"""
+    for victim in "ab":
+        with Lab(bins, a=home(1), b=home(2)) as lab:
+            pair(lab)
+            lab.wait("a", "b", "直连", 10)
+            time.sleep(2)
+            tcp = lab.tcp("a", "b", 30)
+            time.sleep(3)
+            lab.net.detach(victim, lab.hosts[victim])
+            time.sleep(1)
+            lab.hosts[victim] = home(7)
+            lab.net.attach(victim, lab.hosts[victim], "wan1")
+            time.sleep(6)
+            print(f"  {victim} 切换后，恢复直连用时不超过 {6 + lab.wait('a', 'b', '直连', 20):.1f} 秒")
+            tcp.finish(12)
+
+
+def sleeping(bins):
+    """设备休眠一段时间，醒来后自动恢复直连。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
+        for victim in "ab":
+            lab.procs[victim].send_signal(signal.SIGSTOP)
+            time.sleep(45)
+            other = "b" if victim == "a" else "a"
+            assert not lab.member(other, victim)["path"], "应已发现对方离线"
+            # 路由器在此期间清除了映射
+            lab.hosts[victim].nat.reset()
+            lab.procs[victim].send_signal(signal.SIGCONT)
+            time.sleep(0.5)
+            print(f"  {victim} 唤醒后直连用时 {lab.wait('a', 'b', '直连', 30):.1f} 秒")
+            lab.expect_ping("a", "b")
+
+
+def small_mtu(bins):
+    """路径只能通过 1280 字节的 IP 包，且不通知发送方。"""
+    with Lab(bins, a=home(1), b=home(2), mtu=1280) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
+        lab.expect_ping("a", "b")
+        # 切换前探测到的较大 MTU，不应影响切换后的路径
+        lab.net.mtu = 1500
+        time.sleep(30)
+        lab.net.mtu = 1280
+        time.sleep(15)
+        lab.expect_ping("a", "b")
+
+
+def idle_mapping(bins):
+    """NAT 很快清除空闲映射时，连接仍能保持。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        for n in "ab":
+            lab.hosts[n].nat.lifetime = 25
+        pair(lab)
+        lab.wait("a", "b", "直连", 10)
+        time.sleep(90)
+        got, _ = lab.ping("a", "b", count=5, interval=0.2)
+        assert got == 5, f"空闲后 ping 只收到 {got}/5"
+        assert "直连" in lab.member("a", "b")["path"]
+        print("  空闲 90 秒后仍为直连")
+
+
+SCENARIOS = {f.__name__: f for f in (
+    stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
+    coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, switch_network, sleeping,
+    small_mtu, private, restart, idle_mapping, steady)}
 
 
 def main():
     if os.geteuid() != 0 or len(sys.argv) < 2:
         sys.exit(__doc__)
-    ofld = os.path.abspath(sys.argv[1])
+    bins = os.path.abspath(sys.argv[1])
     failed = []
     for name in sys.argv[2:] or SCENARIOS:
         func = SCENARIOS[name]
         print(f"{name}：{func.__doc__}", flush=True)
         try:
-            func(ofld)
+            func(bins)
             print("  通过", flush=True)
         except Exception as e:  # 一个场景失败不影响其他场景
             failed.append(name)
-            print(f"  失败：{e}", flush=True)
+            print(f"  失败：{type(e).__name__} {e}", flush=True)
     sys.exit(f"失败的场景：{failed}" if failed else 0)
 
 

@@ -1,112 +1,353 @@
-//! 节点：组合传输、打洞、协助等模块，维持与其他设备的连接。
+//! 节点：组合传输、打洞、协助、成员管理等模块，维持与同网络设备的连接。
 
-mod home;
+mod announce;
+mod coordinate;
+mod environment;
+mod helper;
+mod homes;
+mod join;
+mod lan;
+pub mod network;
 mod peer;
+mod portmap;
 mod punch;
+mod session;
+pub mod settings;
+pub mod store;
 
 use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
 use noq::Connection;
 use ofl_assist::Assist;
-use ofl_identity::{PublicKey, SecretKey};
+use ofl_discovery::Directory;
+use ofl_identity::{
+    NodeRef, PublicKey, SecretKey, SignedRecord, random,
+    record::{Policy, RelayMode},
+    state::ipv6_prefix,
+};
 use ofl_proto::{
     ALPN_NODE, ALPN_PEER,
     probe::{self, SessionId},
 };
-use ofl_transport::{ProbeIn, Route, Transport, alpn, peer_key};
-use tokio::sync::{mpsc, watch};
+use ofl_transport::{ProbeIn, SockId, Transport, alpn, peer_key};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{Notify, Semaphore, mpsc, watch},
+    task::{AbortHandle, JoinSet},
+};
 
-use crate::{home::Home, peer::Peer};
+use crate::{
+    coordinate::Reply,
+    helper::Helper,
+    join::Join,
+    network::{Issued, now_unix},
+    peer::Peer,
+};
+pub use crate::{
+    join::JoinState,
+    network::{InviteOptions, JoinRequest, Networks},
+    peer::{PeerStatus, Reason},
+    settings::Settings,
+    store::Store,
+};
+
+/// 同时等待验证身份的设备连接上限。
+const MAX_UNVERIFIED: usize = 64;
+/// 同时服务的节点协议连接上限。
+const MAX_NODE_CONNS: usize = 1024;
+/// 转发失败后，隔多久再使用该转发者。
+const RELAY_RETRY: Duration = Duration::from_secs(60);
+const CACHE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub key: SecretKey,
+    pub device: SecretKey,
+    /// 作为节点提供服务时使用的身份，与设备密钥互不关联。
+    pub node: SecretKey,
     /// 监听的 IPv4 地址。端口为 0 时随机选择。
     pub listen: SocketAddr,
     /// 同时监听相同端口的 IPv6。系统不支持时自动跳过。
     pub ipv6: bool,
-    /// 为其他设备提供协助。`observe_port` 由节点自行填写。
-    pub assist: Option<ofl_assist::Config>,
-    /// 驻留的节点：公钥和地址。
-    pub home: Option<(PublicKey, SocketAddr)>,
-    pub peers: Vec<PublicKey>,
+    /// 保存状态的位置。`None` 表示不保存。
+    pub store: Option<Store>,
+    pub settings: Settings,
     /// 直连可用时，仍保留一条转发路径备用，直连中断时可更快恢复。
     pub standby_relay: bool,
+    /// 允许检查私有地址的可达性。仅用于测试。
+    pub allow_private: bool,
+    /// 稳定运行这么久之后，才向他人公开自己是公共节点。
+    pub publish_after: Duration,
+    /// 网络环境变化后，等待这么久再检查可达性。
+    pub settle: Duration,
 }
 
 impl Config {
-    pub fn new(key: SecretKey) -> Self {
+    pub fn new(device: SecretKey, node: SecretKey) -> Self {
         Self {
-            key,
+            device,
+            node,
             listen: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
             ipv6: true,
-            assist: None,
-            home: None,
-            peers: Vec::new(),
+            store: None,
+            settings: Settings::default(),
             standby_relay: true,
+            allow_private: false,
+            publish_after: Duration::from_secs(3600),
+            settle: Duration::from_secs(5),
         }
     }
 }
 
-/// 一条与其他设备的连接状况。
-#[derive(Debug, Clone, PartialEq)]
-pub struct PeerStatus {
-    pub id: PublicKey,
-    /// 当前使用的路径。`None` 表示未连接。
-    pub active: Option<Route>,
-    /// 所有可用路径及其往返时间。
-    pub paths: Vec<(Route, Duration)>,
+/// 其他设备发来的 IP 包。源地址已确认属于该设备，目标地址为本机。
+#[derive(Debug)]
+pub struct Incoming {
+    pub network: PublicKey,
+    pub from: PublicKey,
+    pub packet: Bytes,
 }
 
-type Sessions = Mutex<HashMap<SessionId, mpsc::Sender<ProbeIn>>>;
+/// 协助节点的状况。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelperStatus {
+    pub id: PublicKey,
+    pub member: bool,
+    pub connected: bool,
+    pub relay: bool,
+    pub addrs: Vec<String>,
+    pub error: Option<String>,
+}
 
-struct Inner {
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cache {
+    /// 各设备最近一次直连成功的地址。
+    addresses: HashMap<String, SocketAddr>,
+    /// 已知的公共节点。
+    nodes: Vec<Vec<u8>>,
+    usage_period: u64,
+    usage_bytes: u64,
+}
+
+type Offers = HashMap<SessionId, (PublicKey, mpsc::Sender<Reply>)>;
+
+pub(crate) struct Inner {
+    config: Config,
+    device: SecretKey,
     transport: Transport,
     /// 主套接字：编号和是否为 IPv6。
-    mains: Vec<(usize, bool)>,
-    sessions: Sessions,
-    home: watch::Sender<Option<Arc<Home>>>,
-    packets: mpsc::Sender<(PublicKey, Bytes)>,
-    standby_relay: bool,
+    mains: Vec<(SockId, bool)>,
+    networks: Networks,
+    settings: watch::Sender<Settings>,
+    store: Option<Store>,
+    assist: Arc<Assist>,
+    directory: Arc<Mutex<Directory>>,
+    directory_changed: Notify,
+    peers: Mutex<HashMap<PublicKey, Arc<Peer>>>,
+    helpers: Mutex<HashMap<PublicKey, Arc<Helper>>>,
+    helpers_changed: watch::Sender<u64>,
+    node_errors: Mutex<HashMap<PublicKey, String>>,
+    /// 临时连接的节点及其保留期限。
+    guests: Mutex<HashMap<PublicKey, (NodeRef, Instant)>>,
+    joins: Mutex<Vec<Join>>,
+    joins_changed: Notify,
+    /// 打洞会话收到的探测包。
+    sessions: Mutex<HashMap<SessionId, mpsc::Sender<ProbeIn>>>,
+    /// 地址查询的回复，以事务 ID 区分。
+    observations: Mutex<HashMap<u64, mpsc::Sender<ProbeIn>>>,
+    offers: Mutex<Offers>,
+    seen: Mutex<HashMap<SessionId, Instant>>,
+    relay_failures: Mutex<HashMap<PublicKey, Instant>>,
+    addresses: Mutex<HashMap<PublicKey, SocketAddr>>,
+    /// 路由器上的端口映射。
+    mapped: watch::Sender<Option<SocketAddr>>,
+    /// 暂停为陌生人服务的原因。
+    paused: Mutex<Option<String>>,
+    /// 本机能否从公网到达。`None` 表示尚未检查。
+    reachable: watch::Sender<Option<bool>>,
+    /// 网络环境每次变化时加一。
+    env: watch::Sender<u64>,
+    /// 同时只运行一个端口碰撞，避免触发路由器限制。
+    collision: Arc<Semaphore>,
+    /// 因其他碰撞正在进行而被跳过的设备，名额空出后重试。
+    postponed: Mutex<HashSet<PublicKey>>,
+    local_password: String,
+    packets: mpsc::Sender<Incoming>,
+    tasks: Mutex<JoinSet<()>>,
+}
+
+impl Inner {
+    /// 启动随节点一同结束的任务。
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
+        let mut tasks = self.tasks.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(f)
+    }
+
+    /// 启动任务并取得结果。
+    fn spawn_task<T: Send + 'static>(
+        &self,
+        f: impl Future<Output = T> + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.spawn(async move {
+            let _ = tx.send(f.await);
+        });
+        rx
+    }
+
+    fn node_id(&self) -> PublicKey {
+        self.config.node.public()
+    }
+
+    fn main_socket(&self, v6: bool) -> Option<SockId> {
+        self.mains.iter().find(|m| m.1 == v6).map(|m| m.0)
+    }
+
+    fn is_main(&self, sock: SockId) -> bool {
+        self.mains.iter().any(|m| m.0 == sock)
+    }
+
+    fn peer(&self, id: PublicKey) -> Arc<Peer> {
+        let me = self.networks.me();
+        self.peers.lock().unwrap().entry(id).or_insert_with(|| Peer::new(id, me)).clone()
+    }
+
+    fn existing_peer(&self, id: &PublicKey) -> Option<Arc<Peer>> {
+        self.peers.lock().unwrap().get(id).cloned()
+    }
+
+    fn helpers(&self) -> Vec<Arc<Helper>> {
+        self.helpers.lock().unwrap().values().cloned().collect()
+    }
+
+    fn helper(&self, id: &PublicKey) -> Option<Arc<Helper>> {
+        self.helpers.lock().unwrap().get(id).cloned()
+    }
+
+    fn add_helper(&self, helper: Arc<Helper>) {
+        let kind = if helper.is_member() { "设备" } else { "节点" };
+        tracing::info!("{kind} {:?} 可为本机协调，转发：{}", helper.id, helper.relay);
+        self.node_errors.lock().unwrap().remove(&helper.id);
+        self.helpers.lock().unwrap().insert(helper.id, helper);
+        self.helpers_changed.send_modify(|n| *n += 1);
+    }
+
+    fn remove_helper(&self, helper: &Arc<Helper>) {
+        let mut helpers = self.helpers.lock().unwrap();
+        if helpers.get(&helper.id).is_some_and(|h| Arc::ptr_eq(h, helper)) {
+            helpers.remove(&helper.id);
+            drop(helpers);
+            self.helpers_changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    fn refresh_helpers(&self) {
+        self.helpers().iter().for_each(|h| h.refresh());
+    }
+
+    fn relay_mode(&self, peer: &PublicKey) -> RelayMode {
+        self.networks.relay_mode(peer).stricter(self.settings.borrow().relay_mode.into())
+    }
+
+    fn relay_failed(&self, id: &PublicKey) -> bool {
+        self.relay_failures.lock().unwrap().get(id).is_some_and(|t| t.elapsed() < RELAY_RETRY)
+    }
+
+    fn mark_relay_failed(&self, id: PublicKey) {
+        self.relay_failures.lock().unwrap().insert(id, Instant::now());
+    }
+
+    fn cached_address(&self, id: &PublicKey) -> Option<SocketAddr> {
+        self.addresses.lock().unwrap().get(id).copied()
+    }
+
+    fn cache_address(&self, id: PublicKey, addr: SocketAddr) {
+        self.addresses.lock().unwrap().insert(id, addr);
+    }
+
+    /// 保存他人传来的记录，并转告其他已连接的成员。
+    fn ingest(&self, network: &PublicKey, records: &[SignedRecord], from: Option<PublicKey>) {
+        let added = self.networks.ingest(network, records);
+        self.broadcast(network, &added, from);
+    }
+
+    fn broadcast(&self, network: &PublicKey, records: &[SignedRecord], except: Option<PublicKey>) {
+        if records.is_empty() {
+            return;
+        }
+        let peers: Vec<_> = self.peers.lock().unwrap().values().cloned().collect();
+        for p in peers.iter().filter(|p| Some(p.id) != except) {
+            if let Some(link) = p.live_link() {
+                link.push(network, records);
+            }
+        }
+    }
+
+    /// 源地址必须属于对方，目标地址必须是本机，防止伪造和网络间串扰（设计文档 7.2）。
+    fn accepts(&self, network: &PublicKey, from: &PublicKey, packet: &[u8]) -> bool {
+        let Some((src, dst)) = ofl_net::addresses(packet) else { return false };
+        let Some(routes) = self.networks.with(network, |n| n.routes.clone()) else { return false };
+        routes.get(&src) == Some(from) && routes.get(&dst) == Some(&self.networks.me())
+    }
+
+    /// 是否为某个虚拟网络中的地址。
+    fn is_virtual(&self, ip: IpAddr) -> bool {
+        self.networks
+            .each(|id, n| match ip {
+                IpAddr::V4(ip) => n.view.genesis.as_ref().is_some_and(|g| {
+                    let mask = u32::MAX.checked_shl(32 - g.prefix.min(32)).unwrap_or(0);
+                    u32::from(ip) & mask == g.ipv4 & mask
+                }),
+                IpAddr::V6(ip) => ip.octets()[..8] == ipv6_prefix(id).octets()[..8],
+            })
+            .contains(&true)
+    }
+
+    fn configure_assist(&self) {
+        let mut config = self.settings.borrow().assist(&self.local_password, self.config.allow_private);
+        config.strangers &= self.paused.lock().unwrap().is_none();
+        self.assist.configure(|c| *c = config);
+    }
+
+    fn save_cache(&self) {
+        let Some(store) = &self.store else { return };
+        let usage = self.assist.usage();
+        let addresses = self.addresses.lock().unwrap();
+        let cache = Cache {
+            addresses: addresses.iter().map(|(id, a)| (id.to_string(), *a)).collect(),
+            nodes: self.directory.lock().unwrap().export(),
+            usage_period: usage.period,
+            usage_bytes: usage.bytes,
+        };
+        drop(addresses);
+        if let Err(e) = store.write("cache.json", &cache) {
+            tracing::warn!("{e:#}");
+        }
+    }
 }
 
 pub struct Node {
     inner: Arc<Inner>,
-    peers: HashMap<PublicKey, Arc<Peer>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.tasks.iter().for_each(|t| t.abort());
+        self.inner.tasks.lock().unwrap().abort_all();
+        self.inner.networks.save();
     }
 }
 
 impl Node {
     /// 启动节点。返回的接收端给出其他设备发来的 IP 包。
-    pub async fn start(config: Config) -> anyhow::Result<(Self, mpsc::Receiver<(PublicKey, Bytes)>)> {
-        let me = config.key.public();
-        if config.peers.contains(&me) {
-            anyhow::bail!("对方的设备 ID 不能是本机的 ID：{me}");
-        }
-        if config.home.is_some_and(|(id, _)| id == me) {
-            anyhow::bail!("驻留节点的设备 ID 不能是本机的 ID：{me}");
-        }
-        let mut accept = Vec::new();
-        if !config.peers.is_empty() {
-            accept.push(ALPN_PEER);
-        }
-        if config.assist.is_some() {
-            accept.push(ALPN_NODE);
-        }
-        let (transport, probes) = Transport::bind(config.key, &[config.listen], &accept)?;
+    pub async fn start(config: Config) -> anyhow::Result<(Self, mpsc::Receiver<Incoming>)> {
+        let accept: [(&[u8], &SecretKey); 2] = [(ALPN_PEER, &config.device), (ALPN_NODE, &config.node)];
+        let (transport, probes) = Transport::bind(&[config.listen], &accept)?;
         let mux = &transport.mux;
         let port = mux.socket_addr(0).context("读取监听端口失败")?.port();
         let mut mains = vec![(0, false)];
@@ -116,97 +357,390 @@ impl Node {
                 Err(e) => tracing::info!("未启用 IPv6：{e}"),
             }
         }
-        let assist = match config.assist {
-            Some(mut cfg) => {
-                let mut addr = config.listen;
-                // 优先使用相邻端口，便于配置防火墙
-                addr.set_port(port.wrapping_add(1));
-                let id = match mux.add_socket(addr) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        addr.set_port(0);
-                        mux.add_socket(addr).context("绑定第二个观测端口失败")?
-                    }
-                };
-                cfg.observe_port = mux.socket_addr(id).context("读取观测端口失败")?.port();
-                tracing::info!("为其他设备提供协助：端口 {port} 和 {}，转发 {}", cfg.observe_port, cfg.relay);
-                Some(Assist::new(mux.clone(), cfg))
-            }
-            None => None,
+        // 第二个端口供其他设备判断 NAT 行为。优先使用相邻端口，便于配置防火墙
+        let mut addr = config.listen;
+        addr.set_port(port.wrapping_add(1));
+        let observe = mux.add_socket(addr).or_else(|_| {
+            addr.set_port(0);
+            mux.add_socket(addr)
+        });
+        let observe_port = match observe {
+            Ok(id) => mux.socket_addr(id).map_or(0, |a| a.port()),
+            Err(_) => 0,
         };
-        tracing::info!("节点 {} 已启动，UDP 端口 {port}", transport.public_key());
+
+        let store = config.store.clone();
+        let saved = store.as_ref().map_or(Ok(Vec::new()), Store::networks)?;
+        let cache: Cache = match &store {
+            Some(s) => s.read("cache.json").unwrap_or_default(),
+            None => Cache::default(),
+        };
+        let joins = match &store {
+            Some(s) => s.read("joins.json").unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut directory = Directory::default();
+        for n in &cache.nodes {
+            directory.offer(n, config.node.public(), now_unix());
+        }
+        let directory = Arc::new(Mutex::new(directory));
+        let local_password: String = random::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        let assist_config = config.settings.assist(&local_password, config.allow_private);
+        let usage = ofl_assist::Usage { period: cache.usage_period, bytes: cache.usage_bytes };
+        let assist = Assist::new(transport.clone(), directory.clone(), observe_port, assist_config, usage);
+        tracing::info!(
+            "设备 {:?} 已启动，节点 ID {}，UDP 端口 {port} 和 {observe_port}",
+            config.device.public(),
+            config.node.public()
+        );
 
         let (packets, packets_rx) = mpsc::channel(4096);
+        let addresses = cache.addresses.iter().filter_map(|(id, a)| Some((id.parse().ok()?, *a))).collect();
         let inner = Arc::new(Inner {
+            networks: Networks::new(config.device.clone(), store.clone(), saved),
+            device: config.device.clone(),
+            settings: watch::Sender::new(config.settings.clone()),
+            config,
             transport,
             mains,
+            store,
+            assist,
+            directory,
+            directory_changed: Notify::new(),
+            peers: Mutex::default(),
+            helpers: Mutex::default(),
+            helpers_changed: watch::Sender::new(0),
+            node_errors: Mutex::default(),
+            guests: Mutex::default(),
+            joins: Mutex::default(),
+            joins_changed: Notify::new(),
             sessions: Mutex::default(),
-            home: watch::Sender::new(None),
+            observations: Mutex::default(),
+            offers: Mutex::default(),
+            seen: Mutex::default(),
+            relay_failures: Mutex::default(),
+            addresses: Mutex::new(addresses),
+            mapped: watch::Sender::new(None),
+            paused: Mutex::default(),
+            reachable: watch::Sender::new(None),
+            env: watch::Sender::new(0),
+            collision: Arc::new(Semaphore::new(1)),
+            postponed: Mutex::default(),
+            local_password,
             packets,
-            standby_relay: config.standby_relay,
+            tasks: Mutex::default(),
         });
-        let peers: HashMap<_, _> =
-            config.peers.into_iter().map(|id| (id, Peer::new(id, inner.clone()))).collect();
-        let mut tasks = vec![
-            tokio::spawn(dispatch_probes(inner.clone(), assist.clone(), probes)),
-            tokio::spawn(accept_loop(inner.clone(), assist, peers.clone())),
-        ];
-        if let Some((id, addr)) = config.home {
-            tasks.push(tokio::spawn(home::run(inner.clone(), id, addr, peers.clone())));
+        inner.restore_joins(joins);
+        inner.spawn(dispatch_probes(inner.clone(), probes));
+        inner.spawn(accept_loop(inner.clone()));
+        inner.spawn(homes::supervise(inner.clone()));
+        inner.spawn(join::run(inner.clone()));
+        inner.spawn(announce::run(inner.clone()));
+        inner.spawn(environment::run(inner.clone()));
+        // 只监听回环地址时，外部无法连入
+        if inner.transport.mux.socket_addr(0).is_some_and(|a| !a.ip().is_loopback()) {
+            inner.spawn(portmap::run(inner.clone()));
+            inner.spawn(lan::run(inner.clone()));
         }
-        for peer in peers.values() {
-            tasks.push(tokio::spawn(peer.clone().maintain()));
-        }
-        Ok((Self { inner, peers, tasks }, packets_rx))
+        inner.spawn(announce::resolve_seeds(inner.clone()));
+        inner.spawn(govern(inner.clone()));
+        inner.spawn(publish_presence(inner.clone()));
+        inner.spawn(persist(inner.clone()));
+        Ok((Self { inner }, packets_rx))
     }
 
     pub fn id(&self) -> PublicKey {
-        self.inner.transport.public_key()
+        self.inner.networks.me()
+    }
+
+    pub fn node_id(&self) -> PublicKey {
+        self.inner.node_id()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.inner.transport.mux.socket_addr(0).map_or(0, |a| a.port())
     }
 
     pub fn transport(&self) -> &Transport {
         &self.inner.transport
     }
 
-    /// 发送一个 IP 包。未连接时返回错误，包被丢弃。
-    pub fn send(&self, to: &PublicKey, packet: &[u8]) -> anyhow::Result<()> {
-        self.peers.get(to).ok_or_else(|| anyhow!("未知设备 {to:?}"))?.send(packet)
+    pub fn networks(&self) -> &Networks {
+        &self.inner.networks
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.settings.borrow().clone()
+    }
+
+    pub fn assist_stats(&self) -> ofl_assist::Stats {
+        self.inner.assist.stats()
+    }
+
+    /// 本机能否从公网到达。`None` 表示尚未确定。
+    pub fn reachable(&self) -> Option<bool> {
+        *self.inner.reachable.borrow()
+    }
+
+    /// 修改并保存设置，立即生效。
+    pub fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        let mut settings = self.settings();
+        change(&mut settings);
+        settings.validate()?;
+        if let Some(store) = &self.inner.store {
+            store.write("settings.json", &settings)?;
+        }
+        self.inner.settings.send_replace(settings);
+        self.inner.configure_assist();
+        self.inner.refresh_helpers();
+        Ok(())
+    }
+
+    /// 使用流量计费网络或电池时，暂停为陌生人服务。`None` 表示恢复。
+    pub fn pause_public_assist(&self, reason: Option<String>) {
+        if *self.inner.paused.lock().unwrap() == reason {
+            return;
+        }
+        match &reason {
+            Some(r) => tracing::info!("暂停为陌生人协调：{r}"),
+            None => tracing::info!("恢复为陌生人协调"),
+        }
+        *self.inner.paused.lock().unwrap() = reason;
+        self.inner.configure_assist();
+    }
+
+    pub fn assist_paused(&self) -> Option<String> {
+        self.inner.paused.lock().unwrap().clone()
+    }
+
+    /// 本机的公网地址，仅供显示。
+    pub fn public_addresses(&self) -> Vec<SocketAddr> {
+        self.inner.public_addresses()
+    }
+
+    /// 已知的公共节点数量，以及其中亲自确认过的数量。
+    pub fn known_nodes(&self) -> (usize, usize) {
+        let list = self.inner.directory.lock().unwrap().list();
+        (list.len(), list.iter().filter(|n| n.2).count())
+    }
+
+    /// 按目标地址把 IP 包发给对应的设备。未连接时返回错误，包被丢弃。
+    pub fn send(&self, network: &PublicKey, packet: &[u8]) -> anyhow::Result<()> {
+        let (_, to) = ofl_net::addresses(packet).context("不是 IP 包")?;
+        let routes = self.inner.networks.with(network, |n| n.routes.clone()).context("未知网络")?;
+        let device = routes.get(&to).ok_or_else(|| anyhow!("没有设备使用 {to}"))?;
+        let peer = self.inner.existing_peer(device).and_then(|p| p.live_link());
+        peer.ok_or_else(|| anyhow!("未连接"))?.send_packet(network, packet)
+    }
+
+    pub fn peer_status(&self, id: &PublicKey) -> Option<PeerStatus> {
+        self.inner.existing_peer(id).map(|p| p.status())
     }
 
     pub fn status(&self) -> Vec<PeerStatus> {
-        self.peers.values().map(|p| p.status()).collect()
+        self.inner.peers.lock().unwrap().values().map(|p| p.status()).collect()
     }
 
-    pub async fn shutdown(self) {
-        self.tasks.iter().for_each(|t| t.abort());
+    pub fn helper_status(&self) -> Vec<HelperStatus> {
+        let me = self.node_id();
+        let mut out: Vec<_> = self
+            .inner
+            .helpers()
+            .iter()
+            .filter(|h| h.id != me)
+            .map(|h| HelperStatus {
+                id: h.id,
+                member: h.is_member(),
+                connected: true,
+                relay: h.relay,
+                addrs: h.node.as_ref().map(|n| n.addrs.clone()).unwrap_or_default(),
+                error: None,
+            })
+            .collect();
+        for (id, e) in self.inner.node_errors.lock().unwrap().iter() {
+            if !out.iter().any(|h| h.id == *id) {
+                let error = Some(e.clone());
+                let (member, connected, relay) = (false, false, false);
+                out.push(HelperStatus { id: *id, member, connected, relay, addrs: vec![], error });
+            }
+        }
+        out.sort_by_key(|h| (h.member, h.id));
+        out
+    }
+
+    pub fn joins(&self) -> Vec<(PublicKey, String, JoinState)> {
+        let joins = self.inner.joins.lock().unwrap();
+        joins.iter().map(|j| (j.link.network, j.link.name.clone(), j.state.clone())).collect()
+    }
+
+    pub fn create_network(&self, name: &str, range: Option<(Ipv4Addr, u8)>) -> anyhow::Result<PublicKey> {
+        let range = range.unwrap_or_else(|| self.pick_range());
+        self.inner.networks.create(name, &self.settings().device_name, range)
+    }
+
+    /// 随机选取不与本机现有地址重叠的网段。
+    fn pick_range(&self) -> (Ipv4Addr, u8) {
+        let used: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().iter().map(|i| i.ip()).collect();
+        loop {
+            // 避开 10.0.x.0 等常见网段
+            let net = [10, fastrand::u8(16..=239), fastrand::u8(1..=254)];
+            let clash = used.iter().any(|ip| matches!(ip, IpAddr::V4(ip) if ip.octets()[..2] == net[..2]));
+            let ip = Ipv4Addr::new(net[0], net[1], net[2], 0);
+            if !clash && !self.inner.is_virtual(ip.into()) {
+                return (ip, 24);
+            }
+        }
+    }
+
+    fn finish(&self, network: &PublicKey, issued: Issued) {
+        self.inner.networks.save();
+        self.inner.broadcast(network, &issued, None);
+        self.inner.refresh_helpers();
+    }
+
+    pub fn invite(&self, network: &PublicKey, o: InviteOptions) -> anyhow::Result<String> {
+        let mut nodes = self.inner.networks.view(network).context("本机没有加入该网络")?.policy.nodes.clone();
+        for n in self.inner.published_nodes(network) {
+            if nodes.len() < 4 && !nodes.iter().any(|x| x.id == n.id) {
+                nodes.push(n);
+            }
+        }
+        if nodes.is_empty() {
+            bail!("目前没有可用的节点，受邀设备无法联系本机。请先用 ofl node add 添加节点");
+        }
+        let (link, issued) = self.inner.networks.invite(network, o, nodes)?;
+        self.finish(network, issued);
+        Ok(link)
+    }
+
+    pub fn revoke_invite(&self, network: &PublicKey, invite: &PublicKey) -> anyhow::Result<()> {
+        let issued = self.inner.networks.revoke_invite(network, invite)?;
+        self.finish(network, issued);
+        Ok(())
+    }
+
+    /// 返回网络 ID，以及是否已经加入（否则等待管理员批准）。
+    pub fn join(&self, link: &str) -> anyhow::Result<(PublicKey, bool)> {
+        self.inner.join(link, &self.settings().device_name)
+    }
+
+    pub fn cancel_join(&self, network: &PublicKey) -> anyhow::Result<()> {
+        self.inner.cancel_join(network)
+    }
+
+    pub fn leave(&self, network: &PublicKey) -> anyhow::Result<()> {
+        self.inner.networks.leave(network)
+    }
+
+    pub fn approve(&self, net: &PublicKey, device: &PublicKey, name: Option<String>) -> anyhow::Result<()> {
+        let (r, issued) = self.inner.networks.approve(net, device, name)?;
+        self.finish(net, issued);
+        self.inner.respond(net, &r.invite, device, &r.box_key, true)
+    }
+
+    pub fn deny(&self, network: &PublicKey, device: &PublicKey) -> anyhow::Result<()> {
+        let r = self.inner.networks.deny(network, device)?;
+        self.inner.respond(network, &r.invite, device, &r.box_key, false)
+    }
+
+    pub fn remove_member(&self, network: &PublicKey, device: &PublicKey) -> anyhow::Result<()> {
+        let issued = self.inner.networks.remove_member(network, device)?;
+        self.finish(network, issued);
+        Ok(())
+    }
+
+    pub fn update_member(
+        &self,
+        network: &PublicKey,
+        device: &PublicKey,
+        name: Option<String>,
+        owner: Option<String>,
+        ipv4: Option<Ipv4Addr>,
+    ) -> anyhow::Result<()> {
+        let issued = self.inner.networks.update_member(network, device, name, owner, ipv4)?;
+        self.finish(network, issued);
+        Ok(())
+    }
+
+    pub fn set_policy(&self, network: &PublicKey, change: impl FnOnce(&mut Policy)) -> anyhow::Result<()> {
+        let issued = self.inner.networks.set_policy(network, change)?;
+        self.finish(network, issued);
+        Ok(())
+    }
+
+    pub fn grant_admin(&self, net: &PublicKey, phrase: &str, device: &PublicKey) -> anyhow::Result<()> {
+        let issued = self.inner.networks.grant_admin(net, &SecretKey::from_phrase(phrase)?, device)?;
+        self.finish(net, issued);
+        Ok(())
+    }
+
+    pub fn revoke_admin(
+        &self,
+        network: &PublicKey,
+        phrase: &str,
+        device: &PublicKey,
+        compromised: bool,
+    ) -> anyhow::Result<()> {
+        let root = SecretKey::from_phrase(phrase)?;
+        let issued = self.inner.networks.revoke_admin(network, &root, device, compromised)?;
+        self.finish(network, issued);
+        Ok(())
+    }
+
+    /// 告知网络环境有变化，立即重新观测和寻找路径。
+    pub fn network_changed(&self) {
+        self.inner.network_changed();
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.networks.save();
+        self.inner.save_cache();
+        self.inner.tasks.lock().unwrap().abort_all();
         self.inner.transport.close().await;
     }
 }
 
-/// 把探测包分发给地址查询服务或对应的会话。
-async fn dispatch_probes(
-    inner: Arc<Inner>,
-    assist: Option<Arc<Assist>>,
-    mut probes: mpsc::Receiver<ProbeIn>,
-) {
+/// 把探测包分发给地址查询服务、地址查询的发起者或对应的打洞会话。
+async fn dispatch_probes(inner: Arc<Inner>, mut probes: mpsc::Receiver<ProbeIn>) {
     while let Some(p) = probes.recv().await {
-        if assist.as_ref().is_some_and(|a| a.handle_probe(&p)) {
+        if inner.assist.handle_probe(&p) {
             continue;
         }
-        let Some(session) = probe::peek_session(&p.data) else { continue };
-        if let Some(tx) = inner.sessions.lock().unwrap().get(&session) {
+        let Some((session, txn)) = probe::peek(&p.data) else { continue };
+        let target = match inner.sessions.lock().unwrap().get(&session) {
+            Some(tx) => Some(tx.clone()),
+            None => inner.observations.lock().unwrap().get(&txn).cloned(),
+        };
+        if let Some(tx) = target {
             let _ = tx.try_send(p);
         }
     }
 }
 
-async fn accept_loop(inner: Arc<Inner>, assist: Option<Arc<Assist>>, peers: HashMap<PublicKey, Arc<Peer>>) {
+async fn accept_loop(inner: Arc<Inner>) {
+    let unverified = Arc::new(Semaphore::new(MAX_UNVERIFIED));
+    let nodes = Arc::new(Semaphore::new(MAX_NODE_CONNS));
     while let Some(handshake) = inner.transport.accept().await {
-        let (assist, peers) = (assist.clone(), peers.clone());
-        tokio::spawn(async move {
+        let Ok(permit) = unverified.clone().try_acquire_owned() else { continue };
+        let (me, nodes) = (inner.clone(), nodes.clone());
+        inner.spawn(async move {
             let result = async {
                 let conn = handshake.await?;
-                accept(conn, assist, &peers).await
+                match alpn(&conn).as_deref() {
+                    Some(ALPN_PEER) => accept_peer(&me, conn, permit).await,
+                    Some(ALPN_NODE) => {
+                        drop(permit);
+                        let Ok(_permit) = nodes.try_acquire() else {
+                            conn.close(1u32.into(), b"busy");
+                            return Ok(());
+                        };
+                        me.assist.clone().serve(conn).await
+                    }
+                    _ => {
+                        conn.close(3u32.into(), b"unsupported");
+                        Ok(())
+                    }
+                }
             };
             if let Err(e) = result.await {
                 tracing::debug!("传入连接结束：{e:#}");
@@ -215,22 +749,126 @@ async fn accept_loop(inner: Arc<Inner>, assist: Option<Arc<Assist>>, peers: Hash
     }
 }
 
-async fn accept(
+async fn accept_peer(
+    inner: &Arc<Inner>,
     conn: Connection,
-    assist: Option<Arc<Assist>>,
-    peers: &HashMap<PublicKey, Arc<Peer>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let id = peer_key(&conn).context("对方没有出示公钥")?;
-    match (alpn(&conn).as_deref(), assist) {
-        (Some(ALPN_PEER), _) => match peers.get(&id) {
-            Some(peer) => peer.set_link(conn),
-            None => {
-                tracing::warn!("拒绝未授权的设备 {id:?}");
-                conn.close(2u32.into(), b"not a member");
-            }
-        },
-        (Some(ALPN_NODE), Some(assist)) => assist.serve(conn).await?,
-        _ => conn.close(3u32.into(), b"unsupported"),
+    if id == inner.networks.me() {
+        conn.close(2u32.into(), b"same key");
+        bail!("对方使用了与本机相同的设备密钥，可能是克隆的磁盘");
     }
-    Ok(())
+    // 验证期限过后，连接要么已通过验证，要么已断开
+    let release = inner.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        drop(permit);
+    });
+    let result = session::run(inner.clone(), conn, id).await;
+    release.abort();
+    result
+}
+
+/// 网络状态变化后调整连接，并完成管理员的日常工作。
+async fn govern(inner: Arc<Inner>) {
+    let mut changed = inner.networks.changed.subscribe();
+    let mut settings = inner.settings.subscribe();
+    let mut maintaining: HashMap<PublicKey, AbortHandle> = HashMap::new();
+    let mut modes: HashMap<PublicKey, RelayMode> = HashMap::new();
+    let mut last_refresh = Instant::now();
+    loop {
+        changed.borrow_and_update();
+        settings.borrow_and_update();
+        for (network, issued) in inner.networks.upkeep() {
+            inner.broadcast(&network, &issued, None);
+        }
+        let wanted = inner.networks.peers();
+        maintaining.retain(|id, task| {
+            let keep = wanted.contains(id);
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        for id in &wanted {
+            maintaining.entry(*id).or_insert_with(|| inner.spawn(inner.peer(*id).maintain(inner.clone())));
+        }
+        let peers: Vec<_> = inner.peers.lock().unwrap().values().cloned().collect();
+        for p in peers {
+            match p.live_link() {
+                Some(link) => link.recheck(&inner),
+                // 已被移除且没有连接的设备
+                None if !wanted.contains(&p.id) => {
+                    inner.peers.lock().unwrap().remove(&p.id);
+                }
+                None => {}
+            }
+            let mode = inner.relay_mode(&p.id);
+            if modes.insert(p.id, mode).is_some_and(|old| old != mode) {
+                p.wake(false);
+            }
+        }
+        inner.refresh_helpers();
+        tokio::select! {
+            r = changed.changed() => if r.is_err() { return },
+            _ = settings.changed() => {}
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        // 合并短时间内的多次变化
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if last_refresh.elapsed() > Duration::from_secs(50) {
+            inner.networks.refresh();
+            last_refresh = Instant::now();
+        }
+    }
+}
+
+/// 把本机当前驻留的节点告知其他成员。
+async fn publish_presence(inner: Arc<Inner>) {
+    let mut helpers = inner.helpers_changed.subscribe();
+    let mut networks = inner.networks.changed.subscribe();
+    let mut settings = inner.settings.subscribe();
+    let me = inner.networks.me();
+    loop {
+        // 等连接稳定后再发布，避免频繁产生记录
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        helpers.borrow_and_update();
+        networks.borrow_and_update();
+        let relay = settings.borrow_and_update().relay_members;
+        for id in inner.networks.ids() {
+            let nodes = inner.published_nodes(&id);
+            let current = inner.networks.with(&id, |n| {
+                let p = n.view.presence.get(&me);
+                let same = p.is_some_and(|p| p.relay == relay && (p.nodes == nodes || nodes.is_empty()));
+                same || !n.view.members.contains_key(&me)
+            });
+            if current == Some(false) {
+                let issued = inner.networks.publish_presence(&id, nodes, relay);
+                inner.broadcast(&id, &issued, None);
+            }
+        }
+        tokio::select! {
+            _ = helpers.changed() => {}
+            _ = networks.changed() => {}
+            _ = settings.changed() => {}
+        }
+    }
+}
+
+async fn persist(inner: Arc<Inner>) {
+    let mut changed = inner.networks.changed.subscribe();
+    let mut last_cache = Instant::now();
+    loop {
+        tokio::select! {
+            _ = changed.changed() => {}
+            _ = tokio::time::sleep(CACHE_INTERVAL) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        inner.networks.save();
+        if last_cache.elapsed() >= CACHE_INTERVAL {
+            inner.directory.lock().unwrap().expire(now_unix());
+            inner.save_cache();
+            last_cache = Instant::now();
+        }
+    }
 }

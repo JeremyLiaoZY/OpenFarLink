@@ -21,6 +21,10 @@ const COLLISION_AFTER: Duration = Duration::from_secs(2);
 const COLLISION_SOCKETS: usize = 256;
 /// 碰撞期间的发包间隔，约每秒 100 个。
 const COLLISION_INTERVAL: Duration = Duration::from_millis(10);
+/// 端口预测：每次在预计位置附近的这个范围内随机选择，容忍双方进度不同步和其他流量。
+const PREDICT_BEHIND: i32 = 8;
+const PREDICT_AHEAD: i32 = 16;
+const PREDICT_TIMEOUT: Duration = Duration::from_secs(8);
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 const COLLISION_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_OUTSTANDING: usize = 8192;
@@ -72,11 +76,40 @@ pub enum Role {
     ManySockets,
     /// 本机是稳定映射：从主套接字随机探测对方端口。
     ManyPorts,
+    /// 双方都是变化映射，但端口有规律：各自在预测的范围内探测，尽力而为。
+    Predict,
 }
 
-fn role(local: NatBehavior, remote: NatBehavior) -> Role {
+/// 一方的 NAT 情况。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Side {
+    pub nat: NatBehavior,
+    /// 每次新建映射时外部端口的增量。0 表示无规律。
+    pub step: i32,
+    /// 最近一次新建映射得到的外部地址。
+    pub last_port: Option<SocketAddr>,
+}
+
+impl Side {
+    /// 此后第 `n` 次新建映射时，预计得到的外部地址。
+    fn predict(&self, n: i32) -> Option<SocketAddr> {
+        let last = self.last_port.filter(|a| self.step != 0 && a.is_ipv4() && is_public(a.ip()))?;
+        let port = i32::from(last.port()).checked_add(self.step.checked_mul(n)?)?;
+        Some(SocketAddr::new(last.ip(), u16::try_from(port).ok().filter(|p| *p >= 1024)?))
+    }
+}
+
+impl From<NatBehavior> for Side {
+    fn from(nat: NatBehavior) -> Self {
+        Self { nat, step: 0, last_port: None }
+    }
+}
+
+fn role(local: &Side, remote: &Side) -> Role {
     use NatBehavior::Varying;
-    match (local, remote) {
+    let regular = local.predict(1).is_some() && remote.predict(1).is_some();
+    match (local.nat, remote.nat) {
+        (Varying, Varying) if regular => Role::Predict,
         (Varying, Varying) => Role::None,
         (Varying, _) => Role::ManySockets,
         (_, Varying) => Role::ManyPorts,
@@ -88,6 +121,10 @@ pub struct Puncher {
     session: SessionId,
     key: ProbeKey,
     role: Role,
+    remote: Side,
+    /// 端口预测已发出的包数，对应本机已消耗的映射数。
+    predicted: i32,
+    tried: HashSet<i32>,
     /// 主套接字：编号和是否为 IPv6。
     mains: Vec<(usize, bool)>,
     candidates: Vec<SocketAddr>,
@@ -111,19 +148,26 @@ impl Puncher {
         key: ProbeKey,
         mains: Vec<(usize, bool)>,
         candidates: Vec<SocketAddr>,
-        local: NatBehavior,
-        remote: NatBehavior,
+        local: impl Into<Side>,
+        remote: impl Into<Side>,
         now: Instant,
     ) -> Self {
+        let (local, remote) = (local.into(), remote.into());
+        let role = role(&local, &remote);
+        // 预测要趁端口尚未被其他流量推进，立即开始
+        let wait = if role == Role::Predict { Duration::ZERO } else { COLLISION_AFTER };
         Self {
             session,
             key,
-            role: role(local, remote),
+            role,
+            remote,
+            predicted: 0,
+            tried: HashSet::new(),
             mains,
             candidates,
             started: now,
             next_round: now,
-            next_collision: now + COLLISION_AFTER,
+            next_collision: now + wait,
             opened: false,
             collision_socks: Vec::new(),
             cursor: 0,
@@ -139,6 +183,11 @@ impl Puncher {
         self.role
     }
 
+    /// 放弃端口碰撞和预测，只探测已知地址。
+    pub fn direct_only(&mut self) {
+        self.role = Role::None;
+    }
+
     pub fn status(&self, now: Instant) -> Status {
         if let Some(first) = self.first_reachable {
             return match self.reachable.iter().min_by_key(|p| p.score()) {
@@ -146,7 +195,11 @@ impl Puncher {
                 _ => Status::Working,
             };
         }
-        let timeout = if self.role == Role::None { DIRECT_TIMEOUT } else { COLLISION_TIMEOUT };
+        let timeout = match self.role {
+            Role::None => DIRECT_TIMEOUT,
+            Role::Predict => PREDICT_TIMEOUT,
+            _ => COLLISION_TIMEOUT,
+        };
         if now >= self.started + timeout { Status::Failed } else { Status::Working }
     }
 
@@ -168,6 +221,14 @@ impl Puncher {
                     }
                 }
             }
+            // 对方端口有规律时，它发往本机的映射就在最近一次的后面几个
+            if self.role == Role::ManyPorts
+                && let Some(&(sock, _)) = self.mains.iter().find(|m| !m.1)
+            {
+                for to in (1..=PREDICT_AHEAD).filter_map(|n| self.remote.predict(n)).collect::<Vec<_>>() {
+                    out.push(self.ping(sock, to, now));
+                }
+            }
         }
         if self.role != Role::None && self.first_reachable.is_none() && now >= self.next_collision {
             self.next_collision = now + COLLISION_INTERVAL;
@@ -177,6 +238,20 @@ impl Puncher {
     }
 
     fn collide(&mut self, now: Instant, out: &mut Vec<Action>) {
+        if self.role == Role::Predict {
+            self.predicted += 1;
+            let window = self.predicted - PREDICT_BEHIND..=self.predicted + PREDICT_AHEAD;
+            // 重复的目标不会新建映射，会使双方的进度不一致，因此每个只用一次
+            let fresh: Vec<_> = window.filter(|n| *n > 0 && !self.tried.contains(n)).collect();
+            let Some(n) = self.rng.choice(fresh) else { return };
+            self.tried.insert(n);
+            if let Some(&(sock, _)) = self.mains.iter().find(|m| !m.1)
+                && let Some(to) = self.remote.predict(n)
+            {
+                out.push(self.ping(sock, to, now));
+            }
+            return;
+        }
         let targets: Vec<_> =
             self.candidates.iter().filter(|a| a.is_ipv4() && is_public(a.ip())).copied().collect();
         if targets.is_empty() {
@@ -274,10 +349,20 @@ mod tests {
         map: HashMap<(usize, Option<SocketAddr>), u16>,
         allowed: HashSet<(u16, SocketAddr)>,
         next_sock: usize,
+        /// 有规律时的增量和下一个端口。
+        step: i32,
+        next_port: i32,
     }
 
     impl Host {
-        fn new(ip: &'static str, nat: NatBehavior, remote: NatBehavior, cand: &str, now: Instant) -> Self {
+        fn new(
+            ip: &'static str,
+            nat: impl Into<Side>,
+            remote: impl Into<Side>,
+            cand: &str,
+            now: Instant,
+        ) -> Self {
+            let (nat, remote) = (nat.into(), remote.into());
             let puncher = Puncher::new(
                 [1; 16],
                 [2; 32],
@@ -287,12 +372,27 @@ mod tests {
                 remote,
                 now,
             );
-            Self { puncher, nat, ip, map: HashMap::new(), allowed: HashSet::new(), next_sock: 1 }
+            Self {
+                puncher,
+                nat: nat.nat,
+                ip,
+                map: HashMap::new(),
+                allowed: HashSet::new(),
+                next_sock: 1,
+                step: nat.step,
+                next_port: nat.last_port.map_or(0, |a| i32::from(a.port())),
+            }
         }
 
         fn send(&mut self, sock: usize, to: SocketAddr) -> SocketAddr {
             let varying = self.nat == NatBehavior::Varying;
+            let (step, next) = (self.step, &mut self.next_port);
             let port = *self.map.entry((sock, varying.then_some(to))).or_insert_with(|| match varying {
+                true if step != 0 => {
+                    // 偶尔有其他流量占用端口
+                    *next += step * if fastrand::u8(..) < 25 { 2 } else { 1 };
+                    *next as u16
+                }
                 true => fastrand::u16(1024..),
                 false => 4000,
             });
@@ -308,7 +408,8 @@ mod tests {
         }
     }
 
-    fn run(a_nat: NatBehavior, b_nat: NatBehavior) -> (Status, Status, Duration) {
+    fn run(a_nat: impl Into<Side>, b_nat: impl Into<Side>) -> (Status, Status, Duration) {
+        let (a_nat, b_nat) = (a_nat.into(), b_nat.into());
         let start = Instant::now();
         let mut now = start;
         let mut hosts = [
@@ -384,6 +485,29 @@ mod tests {
         let (a, b, took) = run(NatBehavior::Varying, NatBehavior::Varying);
         assert_eq!((a, b), (Status::Failed, Status::Failed));
         assert!(took <= DIRECT_TIMEOUT + Duration::from_millis(10));
+    }
+
+    fn regular(ip: &str, step: i32, behind: i32) -> Side {
+        // `behind` 为观测之后又被其他流量占用的端口数
+        let last_port = format!("{ip}:{}", 30_000 - step * behind).parse().ok();
+        Side { nat: NatBehavior::Varying, step, last_port }
+    }
+
+    #[test]
+    fn regular_ports_are_predicted() {
+        let ok = (0..20)
+            .filter(|i| {
+                let a = regular("198.51.100.1", 1 + i % 2, i % 4);
+                let b = regular("198.51.100.2", -1, i % 3);
+                let (a, b, _) = run(a, b);
+                assert_eq!(reachable(a), reachable(b));
+                reachable(a)
+            })
+            .count();
+        assert!(ok >= 17, "20 次中成功 {ok} 次");
+        // 一方稳定时无需碰撞，很快就能猜中
+        let (a, _, took) = run(regular("198.51.100.1", 2, 3), NatBehavior::Stable);
+        assert!(reachable(a) && took < COLLISION_AFTER, "{took:?}");
     }
 
     #[test]

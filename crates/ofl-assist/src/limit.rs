@@ -1,0 +1,73 @@
+//! 为陌生人服务时的限速与流量统计（设计文档第 9 节）。
+
+use std::time::Instant;
+
+/// 令牌桶。
+#[derive(Debug)]
+pub struct Bucket {
+    rate: f64,
+    burst: f64,
+    level: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    pub fn new(rate: f64, burst: f64, now: Instant) -> Self {
+        Self { rate, burst, level: burst, last: now }
+    }
+
+    pub fn take(&mut self, n: f64, now: Instant) -> bool {
+        let gained = now.saturating_duration_since(self.last).as_secs_f64() * self.rate;
+        self.level = (self.level + gained).min(self.burst);
+        self.last = now;
+        let ok = self.level >= n;
+        if ok {
+            self.level -= n;
+        }
+        ok
+    }
+}
+
+/// 每月流量，按 30 天一个周期计算。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub period: u64,
+    pub bytes: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, bytes: u64, now: u64) {
+        let period = now / (30 * 86_400);
+        if period != self.period {
+            *self = Self { period, bytes: 0 };
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn bucket_limits_rate() {
+        let t = Instant::now();
+        let mut b = Bucket::new(10.0, 5.0, t);
+        assert_eq!((0..20).filter(|_| b.take(1.0, t)).count(), 5);
+        let later = t + Duration::from_millis(300);
+        assert_eq!((0..20).filter(|_| b.take(1.0, later)).count(), 3);
+        assert_eq!((0..20).filter(|_| b.take(1.0, t + Duration::from_secs(100))).count(), 5);
+    }
+
+    #[test]
+    fn usage_resets_each_period() {
+        let mut u = Usage::default();
+        u.add(5, 100);
+        u.add(5, 200);
+        assert_eq!(u.bytes, 10);
+        u.add(1, 31 * 86_400);
+        assert_eq!((u.period, u.bytes), (1, 1));
+    }
+}

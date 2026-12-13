@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ofl-identity.workspace = true
 prost.workspace = true
 ring.workspace = true
 thiserror.workspace = true
