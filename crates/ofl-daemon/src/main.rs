@@ -2,6 +2,7 @@
 
 mod api;
 mod dns;
+mod forwards;
 mod log;
 mod nics;
 mod platform;
@@ -111,12 +112,18 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     let socket = args.socket.clone().unwrap_or_else(ofl_api::default_socket);
     let listener = api::Listener::bind(&socket)?;
     let store = Store::open(&dir)?;
-    let (node, incoming) = start_node(&args, store).await?;
+    let (node, incoming) = start_node(&args, store.clone()).await?;
     let node = Arc::new(node);
+    let forwards = forwards::Forwards::start(node.clone(), Some(store));
     tracing::info!("设备 ID {}，状态目录 {}", node.id(), dir.display());
     let nics =
         Arc::new(nics::Nics::new(node.clone(), !args.no_interface && !args.public_only, !args.no_dns_config));
-    let server = api::Server { node: node.clone(), nics: nics.clone(), public_only: args.public_only };
+    let server = api::Server {
+        node: node.clone(),
+        nics: nics.clone(),
+        forwards: forwards.clone(),
+        public_only: args.public_only,
+    };
     let watching = async {
         loop {
             // 明确以公共节点方式运行时，不受电源和计费影响

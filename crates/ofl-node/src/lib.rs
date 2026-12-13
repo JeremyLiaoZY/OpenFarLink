@@ -486,6 +486,19 @@ impl Node {
         self.inner.settings.borrow().clone()
     }
 
+    /// 经 QUIC 流连接某成员虚拟地址上的 TCP 端口（端口转发）。
+    pub async fn open_tcp(
+        &self,
+        network: &PublicKey,
+        device: &PublicKey,
+        port: u16,
+    ) -> anyhow::Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> {
+        let link =
+            self.inner.existing_peer(device).and_then(|p| p.live_link()).ok_or_else(|| anyhow!("未连接"))?;
+        let (send, recv) = link.open_forward(network, port).await?;
+        Ok(tokio::io::join(recv, send))
+    }
+
     /// 设置变化时得到通知。
     pub fn watch_settings(&self) -> watch::Receiver<Settings> {
         self.inner.settings.subscribe()

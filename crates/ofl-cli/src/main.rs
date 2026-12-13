@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use ofl_api::{Member, Network, Request, Response, Status};
 
@@ -94,6 +94,9 @@ enum Command {
     /// 管理访问规则。默认拒绝时，只放行规则允许的访问
     #[command(subcommand)]
     Rule(RuleCommand),
+    /// 把本机端口转发到其他设备，不经虚拟网卡
+    #[command(subcommand)]
+    Forward(ForwardCommand),
     /// 修改网络策略
     Policy {
         /// 允许的转发：any、members（仅同网络设备）或 none
@@ -200,6 +203,25 @@ enum RuleCommand {
     },
     /// 按 ofl rule list 中的序号删除规则
     Remove { index: usize },
+}
+
+#[derive(Subcommand)]
+enum ForwardCommand {
+    /// 列出端口转发
+    List,
+    /// 添加转发，例如 ofl forward add nas:22 --local 2222
+    Add {
+        /// 设备名或 ID，加上端口
+        target: String,
+        /// 本机端口，省略时与目标端口相同
+        #[arg(long)]
+        local: Option<u16>,
+        /// 本机监听的地址。默认 127.0.0.1，只有本机能使用；0.0.0.0 允许局域网中的其他设备使用
+        #[arg(long)]
+        bind: Option<String>,
+    },
+    /// 删除转发，指定本机端口或 地址:端口
+    Remove { listen: String },
 }
 
 fn parse_default(s: &str) -> Result<bool, String> {
@@ -406,6 +428,24 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let request = Request::RuleAdd { network, from, to, protocol: proto, ports: port };
             client.done(request, "规则已添加")?;
         }
+        Command::Forward(ForwardCommand::List) => {
+            let status = client.status()?;
+            if status.forwards.is_empty() {
+                println!("没有端口转发");
+            }
+            for f in &status.forwards {
+                print_forward(f);
+            }
+        }
+        Command::Forward(ForwardCommand::Add { target, local, bind }) => {
+            let (device, port) = target.rsplit_once(':').context("请写成 设备:端口，例如 nas:22")?;
+            let port: u16 = port.parse().ok().filter(|p| *p != 0).context("端口无效")?;
+            let device = device.into();
+            client.done(Request::ForwardAdd { network, device, port, local, bind }, "端口转发已添加")?;
+        }
+        Command::Forward(ForwardCommand::Remove { listen }) => {
+            client.done(Request::ForwardRemove { listen }, "端口转发已删除")?;
+        }
         Command::Rule(RuleCommand::Remove { index }) => {
             client.done(Request::RuleRemove { network, index }, "规则已删除")?;
         }
@@ -461,6 +501,11 @@ fn notify_assist(client: &Client) -> anyhow::Result<()> {
     );
     client.call(&Request::Acknowledge)?;
     Ok(())
+}
+
+fn print_forward(f: &ofl_api::Forward) {
+    let error = f.error.as_ref().map(|e| format!("（{e}）")).unwrap_or_default();
+    println!("  {} → {}:{}（网络 {}）{error}", f.listen, f.device, f.port, f.network);
 }
 
 fn print_phrase(phrase: &str) {
@@ -626,6 +671,12 @@ fn print_status(s: &Status) {
             (None, false) => "已连接，可协调".into(),
         };
         println!("  {} {}  {state}", pad(kind, 10), &n.id[..8]);
+    }
+    if !s.forwards.is_empty() {
+        println!("\n端口转发");
+        for f in &s.forwards {
+            print_forward(f);
+        }
     }
     let a = &s.assist;
     let reachable = match a.reachable {

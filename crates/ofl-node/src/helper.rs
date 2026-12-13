@@ -219,7 +219,7 @@ impl Helper {
 /// 请已连接的同网络设备协助。
 pub async fn run_member(inner: &Arc<Inner>, session: &Arc<Session>) -> anyhow::Result<()> {
     let (mut send, recv) = session.conn.open_bi().await?;
-    send_message(&mut send, &StreamOpen { kind: StreamKind::Assist.into() }).await?;
+    send_message(&mut send, &StreamOpen { kind: StreamKind::Assist.into(), ..Default::default() }).await?;
     run(inner, session.conn.clone(), send, recv, session.peer, None).await
 }
 

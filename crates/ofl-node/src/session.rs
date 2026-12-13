@@ -19,14 +19,17 @@ use ofl_proto::{
     DATAGRAM_IP, DATAGRAM_RELAY_IN, DATAGRAM_RELAY_OUT,
     control::{
         self, Common, Control, Digest, Have, Hello, IDS_PER_MESSAGE, Kind, MAX_NETWORKS, Records,
-        RefuseReason, Refused, StreamKind, StreamOpen,
+        RefuseReason, Refused, StreamKind, StreamOpen, StreamReply,
     },
 };
 use ofl_transport::{Paths, Reassembler, recv_message, send_message, split};
 use ring::hmac;
 use tokio::sync::{mpsc, watch};
 
-use crate::{Incoming, Inner, coordinate::Carrier, helper};
+use crate::{Incoming, Inner, acl, coordinate::Carrier, helper};
+
+/// 端口转发：等待对方答复，以及对方连接本机端口的时间。
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 连接后必须在此时间内证明成员身份。
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,6 +115,26 @@ impl Session {
             self.conn.send_datagram(part)?;
         }
         Ok(())
+    }
+
+    /// 打开到对方虚拟地址上 TCP 端口的流（端口转发）。
+    pub async fn open_forward(
+        &self,
+        network: &PublicKey,
+        port: u16,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
+        let index = self.open.read().unwrap().iter().position(|n| n.as_ref() == Some(network));
+        let index = index.ok_or_else(|| anyhow!("通道尚未开放"))?;
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let open = StreamOpen { kind: StreamKind::Forward.into(), network: index as u32, port: port.into() };
+        send_message(&mut send, &open).await?;
+        let reply: StreamReply = tokio::time::timeout(FORWARD_TIMEOUT * 2, recv_message(&mut recv))
+            .await
+            .context("对方没有响应")??;
+        if !reply.error.is_empty() {
+            bail!("对方未能连接端口 {port}：{}", reply.error);
+        }
+        Ok((send, recv))
     }
 
     /// 通过本连接直接传递协调内容。
@@ -578,6 +601,7 @@ async fn accept_stream(inner: Arc<Inner>, session: Arc<Session>, send: SendStrea
             StreamKind::Assist => {
                 inner.assist.serve_stream(session.conn.clone(), send, recv, true).await?;
             }
+            StreamKind::Forward => serve_forward(&inner, &session, &open, send, recv).await?,
             StreamKind::Unknown => tracing::debug!("不支持的流类型 {}", open.kind),
         }
         anyhow::Ok(())
@@ -594,4 +618,42 @@ async fn accept_stream(inner: Arc<Inner>, session: Arc<Session>, send: SendStrea
         // 失去成员身份后立即停止协助
         _ = revoked => {}
     }
+}
+
+/// 对方请求连接本机的 TCP 端口：按访问规则检查后，连接本机在该网络中的虚拟地址，
+/// 因此能访问的服务与经虚拟网卡访问时相同。
+async fn serve_forward(
+    inner: &Inner,
+    session: &Session,
+    open: &StreamOpen,
+    mut send: SendStream,
+    recv: RecvStream,
+) -> anyhow::Result<()> {
+    let connect = async {
+        let network = session.open.read().unwrap().get(open.network as usize).copied().flatten();
+        let network = network.context("通道未开放")?;
+        let port = u16::try_from(open.port).ok().filter(|p| *p != 0).context("端口无效")?;
+        let view = inner.networks.view(&network).context("未知网络")?;
+        let me = inner.networks.me();
+        if !acl::allows_tcp(&view, &session.peer, &me, port) {
+            bail!("访问规则不允许");
+        }
+        let m = view.members.get(&me).context("本机不是成员")?;
+        let ip: std::net::IpAddr = m.ipv4.filter(|_| !m.ipv4_conflict).map_or(m.ipv6.into(), Into::into);
+        let tcp = tokio::time::timeout(FORWARD_TIMEOUT, tokio::net::TcpStream::connect((ip, port))).await;
+        tcp.context("连接超时")?.context("连接被拒绝")
+    };
+    match connect.await {
+        Err(e) => {
+            send_message(&mut send, &StreamReply { error: format!("{e:#}") }).await?;
+            let _ = send.finish();
+        }
+        Ok(mut tcp) => {
+            let _ = tcp.set_nodelay(true);
+            send_message(&mut send, &StreamReply::default()).await?;
+            let mut stream = tokio::io::join(recv, send);
+            tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
+        }
+    }
+    Ok(())
 }

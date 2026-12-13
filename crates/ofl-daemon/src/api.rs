@@ -32,6 +32,7 @@ const MAX_CLIENTS: usize = 32;
 pub struct Server {
     pub node: Arc<Node>,
     pub nics: Arc<Nics>,
+    pub forwards: Arc<crate::forwards::Forwards>,
     pub public_only: bool,
 }
 
@@ -502,6 +503,43 @@ impl Server {
                     p.rules.remove(index - 1);
                 })?;
             }
+            Request::ForwardAdd { network, device, port, local, bind } => {
+                let id = self.network(network.as_deref())?;
+                let device = self.device(&id, &device)?;
+                if device == node.id() {
+                    bail!("不能转发到本机");
+                }
+                if port == 0 {
+                    bail!("端口无效");
+                }
+                let ip: std::net::IpAddr = match bind.as_deref() {
+                    None => Ipv4Addr::LOCALHOST.into(),
+                    Some(b) => b.parse().with_context(|| format!("“{b}”不是 IP 地址"))?,
+                };
+                let listen = std::net::SocketAddr::new(ip, local.unwrap_or(port));
+                let forward = crate::forwards::Forward {
+                    listen,
+                    network: id.to_string(),
+                    device: device.to_string(),
+                    port,
+                };
+                self.forwards.add(forward)?;
+            }
+            Request::ForwardRemove { listen } => {
+                let listen = match listen.parse::<u16>() {
+                    Ok(port) => {
+                        let list = self.forwards.list();
+                        let found: Vec<_> = list.iter().filter(|(f, _)| f.listen.port() == port).collect();
+                        match found[..] {
+                            [(f, _)] => f.listen,
+                            [] => bail!("本机没有在端口 {port} 上转发"),
+                            _ => bail!("有多个地址使用端口 {port}，请写成 地址:端口"),
+                        }
+                    }
+                    Err(_) => listen.parse().with_context(|| format!("“{listen}”不是端口或 地址:端口"))?,
+                };
+                self.forwards.remove(listen)?;
+            }
             Request::Settings => {
                 return Ok(Response::Settings { settings: serde_json::to_value(node.settings())? });
             }
@@ -711,6 +749,25 @@ impl Server {
                 relay_members: settings.relay_members,
             },
             notices,
+            forwards: self
+                .forwards
+                .list()
+                .into_iter()
+                .map(|(f, error)| {
+                    let (network, device) = (f.network.parse().ok(), f.device.parse().ok());
+                    let view = network.and_then(|n| node.networks().view(&n));
+                    let net_name = view.as_ref().and_then(|v| v.genesis.as_ref()).map(|g| g.name.clone());
+                    let member = view.as_ref().zip(device).and_then(|(v, d)| v.members.get(&d));
+                    let dev_name = member.map(|m| m.name.clone()).filter(|n| !n.is_empty());
+                    api::Forward {
+                        listen: f.listen.to_string(),
+                        network: net_name.unwrap_or(f.network[..8].into()),
+                        device: dev_name.unwrap_or(f.device[..8].into()),
+                        port: f.port,
+                        error,
+                    }
+                })
+                .collect(),
         }
     }
 }

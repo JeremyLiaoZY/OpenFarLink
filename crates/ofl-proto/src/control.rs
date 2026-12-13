@@ -140,6 +140,19 @@ pub fn batches(records: Vec<SignedRecord>) -> Vec<Vec<SignedRecord>> {
 pub struct StreamOpen {
     #[prost(enumeration = "StreamKind", tag = "1")]
     pub kind: i32,
+    /// 端口转发：通道序号和目标端口。
+    #[prost(uint32, tag = "2")]
+    pub network: u32,
+    #[prost(uint32, tag = "3")]
+    pub port: u32,
+}
+
+/// 对端口转发请求的答复，之后流中是 TCP 连接的内容。
+#[derive(Clone, PartialEq, Message)]
+pub struct StreamReply {
+    /// 为空表示成功。
+    #[prost(string, tag = "1")]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, prost::Enumeration)]
@@ -148,6 +161,8 @@ pub enum StreamKind {
     Unknown = 0,
     /// 请对方协助协调和转发，之后使用节点协议。
     Assist = 1,
+    /// 连接对方虚拟地址上的 TCP 端口（设计文档 7.1）。
+    Forward = 2,
 }
 
 #[cfg(test)]

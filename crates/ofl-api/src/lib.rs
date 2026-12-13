@@ -133,6 +133,20 @@ pub enum Request {
         network: Option<String>,
         index: usize,
     },
+    /// 在本机 `bind:local` 上监听，连接转发到设备的 `port` 端口。
+    ForwardAdd {
+        network: Option<String>,
+        device: String,
+        port: u16,
+        /// 省略时与 `port` 相同。
+        local: Option<u16>,
+        /// 省略时为 127.0.0.1，只有本机能使用。
+        bind: Option<String>,
+    },
+    ForwardRemove {
+        /// 本机端口，或 `地址:端口`。
+        listen: String,
+    },
     Settings,
     Set {
         key: String,
@@ -167,6 +181,18 @@ pub struct Status {
     pub assist: Assist,
     /// 需要用户留意的事项。
     pub notices: Vec<String>,
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Forward {
+    pub listen: String,
+    pub network: String,
+    pub device: String,
+    pub port: u16,
+    /// 最近一次连接失败的原因。
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

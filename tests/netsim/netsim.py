@@ -488,6 +488,38 @@ print(a[0] if d == b'hello' else '-')
 """
 
 
+TCP_ECHO = """
+import socket, sys, threading
+s = socket.create_server((sys.argv[1], 9100))
+print('ready', flush=True)
+def serve(c):
+    while d := c.recv(65536):
+        c.sendall(d)
+    c.close()
+while True:
+    threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+"""
+
+TCP_ASK = """
+import os, socket, sys
+data = os.urandom(int(sys.argv[2]))
+c = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5)
+c.sendall(data)
+got = b''
+while len(got) < len(data):
+    d = c.recv(65536)
+    if not d:
+        break
+    got += d
+print('ok' if got == data else 'bad %d' % len(got))
+"""
+
+
+def tcp_forward(at, port, size):
+    out = subprocess.run(in_ns(at, "python3", "-c", TCP_ASK, str(port), str(size)), capture_output=True, text=True)
+    return out.stdout.strip() == "ok"
+
+
 def udp_echo(at, ip):
     """从 at 向 ip 的 9000 端口发一个 UDP 包，返回是否收到来自 ip 的回复。"""
     out = subprocess.run(in_ns(at, "python3", "-c", UDP_ASK, ip), capture_output=True, text=True)
@@ -841,6 +873,29 @@ def subnet_routes(bins):
             server.kill()
 
 
+def port_forward(bins):
+    """本机端口经 QUIC 流转发到对方虚拟地址上的 TCP 端口，并受访问规则约束。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 20)
+        server = subprocess.Popen(in_ns("b", "python3", "-c", TCP_ECHO, lab.ip("b")), stdout=subprocess.PIPE)
+        try:
+            server.stdout.readline()
+            lab.ofl("a", "forward", "add", "device-b:9100", "--local", "2222")
+            assert tcp_forward("a", 2222, 1_000_000), "经转发传输 1 MB 应原样返回"
+            assert lab.status("a")["forwards"][0]["error"] is None
+            lab.ofl("a", "policy", "--default", "deny")
+            lab.until("b 收到策略", 10, lambda: lab.status("b")["networks"][0]["default_deny"])
+            assert not tcp_forward("a", 2222, 100), "默认拒绝时转发应被拒绝"
+            assert "访问规则" in (lab.status("a")["forwards"][0]["error"] or "")
+            lab.ofl("a", "rule", "add", "--to", "device-b", "--proto", "tcp", "--port", "9100")
+            lab.until("规则生效", 10, lambda: tcp_forward("a", 2222, 1000))
+            lab.ofl("a", "forward", "remove", "2222")
+            assert not tcp_forward("a", 2222, 100), "删除后端口应关闭"
+        finally:
+            server.kill()
+
+
 def idle_mapping(bins):
     """NAT 很快清除空闲映射时，连接仍能保持。"""
     with Lab(bins, a=home(1), b=home(2)) as lab:
@@ -858,7 +913,7 @@ def idle_mapping(bins):
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, switch_network, sleeping,
-    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes)}
+    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward)}
 
 
 def main():
