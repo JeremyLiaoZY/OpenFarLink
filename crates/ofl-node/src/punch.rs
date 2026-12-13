@@ -42,7 +42,13 @@ pub async fn punch(
             permit
         }
     };
-    tracing::debug!("开始打洞，候选 {:?}，碰撞角色 {:?}", remote.candidates(), puncher.role());
+    tracing::debug!(
+        "开始打洞，候选 {:?}，碰撞角色 {:?}，本机 {:?}，对方 {:?}",
+        remote.candidates(),
+        puncher.role(),
+        (local.step, local.last_port),
+        (remote.port_step, &remote.last_port)
+    );
     let (tx, rx) = oneshot::channel();
     let me = inner.clone();
     inner.spawn(async move {

@@ -532,6 +532,21 @@ impl View {
     /// 证明某设备已被移除的记录，让对方得知自己的状态。
     pub fn removal_proof(&self, set: &RecordSet, device: &PublicKey) -> Vec<SignedRecord> {
         let mut out = Vec::new();
+        if self.suspended.contains(device) {
+            // 签发其证书的管理员已被撤销：附上撤销记录，对方据此得知自己被暂停
+            let signers: BTreeSet<_> = set
+                .iter()
+                .filter(|(_, e)| matches!(&e.kind, Kind::MemberCert(c) if c.device == device.as_bytes()))
+                .map(|(_, e)| e.signer)
+                .collect();
+            for (_, e) in set.iter() {
+                if let Kind::AdminRevoke(r) = &e.kind
+                    && key(&r.device).is_some_and(|d| signers.contains(&d))
+                {
+                    out.push(e.raw.clone());
+                }
+            }
+        }
         if !self.revoked.contains(device) {
             return out;
         }

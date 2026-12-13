@@ -149,7 +149,8 @@ fn admin_revocation() {
     assert_eq!(n.view(T0).standing(&n.admin.public()), Standing::Member);
 
     let device = bytes(&n.admin);
-    n.by_root(Kind::AdminRevoke(AdminRevoke { device, created: T0 + 10, honored: vec![honored.0.to_vec()] }));
+    let revoke =
+        n.by_root(Kind::AdminRevoke(AdminRevoke { device, created: T0 + 10, honored: vec![honored.0.to_vec()] }));
     // 失窃密钥在撤销后伪造的移除无效
     n.revoke(&late);
     let v = n.view(T0 + 10);
@@ -158,6 +159,8 @@ fn admin_revocation() {
     assert_eq!(v.standing(&dev.public()), Standing::Suspended);
     assert_eq!(v.standing(&late.public()), Standing::Suspended);
     assert_eq!(v.standing(&kicked.public()), Standing::Revoked);
+    // 拒绝被暂停的设备时，附上的证明包含撤销记录
+    assert!(v.removal_proof(&n.set, &dev.public()).contains(&revoke));
     // 第二位管理员补签后恢复
     let cert = v.new_cert(dev.public(), box_of(&dev), "设备".into(), T0 + 10, None);
     n.set.issue(&second, Kind::MemberCert(cert)).unwrap();

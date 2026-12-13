@@ -239,15 +239,21 @@ impl Puncher {
 
     fn collide(&mut self, now: Instant, out: &mut Vec<Action>) {
         if self.role == Role::Predict {
+            // 从新套接字发出：主套接字以前发往过的目标会复用旧映射，端口不再递增
+            if !self.opened {
+                self.opened = true;
+                out.push(Action::OpenSockets(1));
+                return;
+            }
+            let main = self.mains.iter().find(|m| !m.1).map(|m| m.0);
+            let Some(sock) = self.collision_socks.first().copied().or(main) else { return };
             self.predicted += 1;
             let window = self.predicted - PREDICT_BEHIND..=self.predicted + PREDICT_AHEAD;
             // 重复的目标不会新建映射，会使双方的进度不一致，因此每个只用一次
             let fresh: Vec<_> = window.filter(|n| *n > 0 && !self.tried.contains(n)).collect();
             let Some(n) = self.rng.choice(fresh) else { return };
             self.tried.insert(n);
-            if let Some(&(sock, _)) = self.mains.iter().find(|m| !m.1)
-                && let Some(to) = self.remote.predict(n)
-            {
+            if let Some(to) = self.remote.predict(n) {
                 out.push(self.ping(sock, to, now));
             }
             return;
@@ -508,6 +514,26 @@ mod tests {
         // 一方稳定时无需碰撞，很快就能猜中
         let (a, _, took) = run(regular("198.51.100.1", 2, 3), NatBehavior::Stable);
         assert!(reachable(a) && took < COLLISION_AFTER, "{took:?}");
+    }
+
+    #[test]
+    fn predictions_use_a_fresh_socket() {
+        let now = Instant::now();
+        let a = regular("198.51.100.1", 1, 0);
+        let mut p =
+            Host::new("198.51.100.1", a, regular("198.51.100.2", 2, 0), "198.51.100.2:4000", now).puncher;
+        assert!(p.tick(now).contains(&Action::OpenSockets(1)));
+        p.add_collision_sockets(&[7]);
+        let later = now + COLLISION_INTERVAL;
+        let socks: Vec<_> = p
+            .tick(later)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Send { sock, to, .. } if to.port() != 4000 => Some(sock),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(socks, [7]);
     }
 
     #[test]

@@ -275,20 +275,25 @@ impl Inner {
         local
     }
 
-    /// 用全新的套接字连续新建两个映射，观察外部端口是否有规律。
+    /// 用两个全新的套接字连续新建四个映射，观察外部端口是否有规律。
+    ///
+    /// 两次观测之间可能有其他流量占用端口，因此取最小的端口差作为增量。
     async fn port_progress(&self, helpers: &[Arc<Helper>]) -> Option<(i32, SocketAddr)> {
         let helper =
             helpers.iter().find(|h| h.observed.lock().unwrap().iter().any(|o| o.target.is_ipv4()))?;
-        let sock = self.transport.mux.add_socket("0.0.0.0:0".parse().expect("常量有效")).ok()?;
-        let first = helper.observe(self, sock, 0).await;
-        let second = match first {
-            Some(_) => helper.observe(self, sock, 1).await,
-            None => None,
-        };
-        self.transport.mux.remove_sockets(&[sock].into());
-        let (first, second) = (first?.seen, second?.seen);
-        let step = i32::from(second.port()) - i32::from(first.port());
-        (first.ip() == second.ip() && step != 0 && step.abs() <= MAX_STEP).then_some((step, second))
+        let any = "0.0.0.0:0".parse().expect("常量有效");
+        let socks = [self.transport.mux.add_socket(any).ok()?, self.transport.mux.add_socket(any).ok()?];
+        let mut seen = Vec::new();
+        for sock in socks {
+            for target in 0..2 {
+                match helper.observe(self, sock, target).await {
+                    Some(o) => seen.push(o.seen),
+                    None => break,
+                }
+            }
+        }
+        self.transport.mux.remove_sockets(&socks.into());
+        progress(&seen)
     }
 
     /// 本机网卡上的地址，排除虚拟网卡。
@@ -331,5 +336,49 @@ impl Inner {
         ips.dedup();
         ips.truncate(8);
         ips
+    }
+}
+
+/// 由连续新建的映射推断端口增量，返回增量和最后一个外部地址。
+///
+/// 增量取最小的端口差，其余的差须是它的 1 到 4 倍，即中间被其他流量占用了几个端口。
+fn progress(seen: &[SocketAddr]) -> Option<(i32, SocketAddr)> {
+    let (first, last) = (seen.first()?, *seen.last()?);
+    if seen.len() < 2 || seen.iter().any(|a| a.ip() != first.ip()) {
+        return None;
+    }
+    let diffs: Vec<i32> = seen.windows(2).map(|w| i32::from(w[1].port()) - i32::from(w[0].port())).collect();
+    let step = *diffs.iter().min_by_key(|d| d.abs())?;
+    let regular = step != 0
+        && step.abs() <= MAX_STEP
+        && diffs.iter().all(|d| d % step == 0 && (1..=4).contains(&(d / step)));
+    regular.then_some((step, last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ports(list: &[u16]) -> Vec<SocketAddr> {
+        list.iter().map(|p| SocketAddr::from(([198, 51, 100, 1], *p))).collect()
+    }
+
+    #[test]
+    fn port_progress() {
+        let last = |p| Some(SocketAddr::from(([198, 51, 100, 1], p)));
+        assert_eq!(progress(&ports(&[100, 101, 103, 104])), Some((1, last(104).unwrap())));
+        assert_eq!(progress(&ports(&[100, 104, 106, 108])), Some((2, last(108).unwrap())));
+        assert_eq!(progress(&ports(&[500, 498, 497])), Some((-1, last(497).unwrap())));
+        // 只有两次观测时照常推断
+        assert_eq!(progress(&ports(&[100, 102])), Some((2, last(102).unwrap())));
+        // 无规律、方向不一致或间隔过大
+        assert_eq!(progress(&ports(&[100, 3000, 41000, 7])), None);
+        assert_eq!(progress(&ports(&[100, 101, 100])), None);
+        assert_eq!(progress(&ports(&[100, 101, 120])), None);
+        assert_eq!(progress(&ports(&[100, 100])), None);
+        assert_eq!(progress(&ports(&[100])), None);
+        let mut other = ports(&[100, 101, 102]);
+        other[1].set_ip([198, 51, 100, 2].into());
+        assert_eq!(progress(&other), None);
     }
 }
