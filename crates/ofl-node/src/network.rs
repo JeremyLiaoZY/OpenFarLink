@@ -56,6 +56,19 @@ pub struct InviteOptions {
     pub ipv4: Option<Ipv4Addr>,
 }
 
+/// 管理员修改成员证书的内容，`None` 表示不变。
+#[derive(Debug, Clone, Default)]
+pub struct MemberChange {
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    pub ipv4: Option<Ipv4Addr>,
+    /// 批准发布的网段，替换原有的全部网段。
+    pub subnets: Option<Vec<ofl_identity::Subnet>>,
+}
+
+/// 每台设备可发布的网段数量上限。
+const MAX_SUBNETS: usize = 16;
+
 pub struct Net {
     pub set: RecordSet,
     pub view: Arc<View>,
@@ -480,21 +493,25 @@ impl Networks {
         &self,
         id: &PublicKey,
         device: &PublicKey,
-        name: Option<String>,
-        owner: Option<String>,
-        ipv4: Option<Ipv4Addr>,
+        change: MemberChange,
     ) -> anyhow::Result<Issued> {
         self.modify(id, |n, me| {
             require_admin(n, me)?;
             let now = now_unix();
             let mut c = n.view.reissued(&n.set, device, now).context("该设备不存在或已被移除")?;
-            if let Some(name) = name {
+            if let Some(name) = change.name {
                 c.name = clean_name(&name);
             }
-            if let Some(owner) = owner {
+            if let Some(owner) = change.owner {
                 c.owner = clean_name(&owner);
             }
-            if let Some(ip) = ipv4 {
+            if let Some(subnets) = change.subnets {
+                if subnets.len() > MAX_SUBNETS {
+                    bail!("每台设备最多发布 {MAX_SUBNETS} 个网段");
+                }
+                c.subnets = subnets;
+            }
+            if let Some(ip) = change.ipv4 {
                 let taken = n.view.member_at(ip.into()).is_some_and(|m| m.device != *device);
                 if taken || !in_range(&n.view, ip) {
                     bail!("{ip} 已被占用，或不在网络的网段内");

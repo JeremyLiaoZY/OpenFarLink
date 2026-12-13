@@ -143,6 +143,59 @@ pub struct MemberCert {
     /// 该设备使用的邀请，用于判断邀请是否已被占用。
     #[prost(bytes = "vec", tag = "10")]
     pub invite: Vec<u8>,
+    /// 管理员批准该设备发布的物理网段（设计文档 8.5）。
+    #[prost(message, repeated, tag = "11")]
+    pub subnets: Vec<Subnet>,
+}
+
+/// IPv4 网段。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Message)]
+pub struct Subnet {
+    #[prost(uint32, tag = "1")]
+    pub ip: u32,
+    #[prost(uint32, tag = "2")]
+    pub prefix: u32,
+}
+
+impl Subnet {
+    fn mask(&self) -> u32 {
+        u32::MAX.checked_shl(32 - self.prefix.min(32)).unwrap_or(0)
+    }
+
+    /// 网段地址与前缀长度一致，且不是整个地址空间。
+    pub fn valid(&self) -> bool {
+        (1..=32).contains(&self.prefix) && self.ip & !self.mask() == 0
+    }
+
+    pub fn contains(&self, ip: std::net::Ipv4Addr) -> bool {
+        u32::from(ip) & self.mask() == self.ip
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let mask = self.mask() & other.mask();
+        self.ip & mask == other.ip & mask
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", std::net::Ipv4Addr::from(self.ip), self.prefix)
+    }
+}
+
+impl std::str::FromStr for Subnet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (ip, prefix) = s.split_once('/').ok_or("格式应为 192.168.1.0/24")?;
+        let ip: std::net::Ipv4Addr = ip.parse().map_err(|_| "IPv4 地址无效")?;
+        let prefix: u32 = prefix.parse().map_err(|_| "前缀长度无效")?;
+        let subnet = Self { ip: ip.into(), prefix };
+        if !subnet.valid() {
+            return Err(format!("{s} 不是网段地址，或前缀长度不在 1 到 32 之间"));
+        }
+        Ok(subnet)
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -248,6 +301,57 @@ pub struct Policy {
     /// 成员证书有效天数，0 表示默认值。
     #[prost(uint32, tag = "5")]
     pub cert_days: u32,
+    /// 默认拒绝，只放行 `rules` 允许的访问（设计文档 8.4）。
+    #[prost(bool, tag = "6")]
+    pub default_deny: bool,
+    #[prost(message, repeated, tag = "7")]
+    pub rules: Vec<Rule>,
+    /// 转发广播和组播（设计文档 8.5）。
+    #[prost(bool, tag = "8")]
+    pub broadcast: bool,
+    /// 除 mDNS 和 SSDP 外，另外转发的 UDP 广播端口。
+    #[prost(uint32, repeated, tag = "9")]
+    pub broadcast_ports: Vec<u32>,
+}
+
+/// 访问规则：允许 `from` 访问 `to` 的指定协议和端口。
+#[derive(Clone, PartialEq, Message)]
+pub struct Rule {
+    #[prost(message, optional, tag = "1")]
+    pub from: Option<Selector>,
+    #[prost(message, optional, tag = "2")]
+    pub to: Option<Selector>,
+    #[prost(enumeration = "Protocol", tag = "3")]
+    pub protocol: i32,
+    /// 目标端口，为空表示全部。对 ICMP 无意义。
+    #[prost(message, repeated, tag = "4")]
+    pub ports: Vec<PortRange>,
+}
+
+/// 按设备或归属标签选择，均为空表示任意设备。
+#[derive(Clone, PartialEq, Message)]
+pub struct Selector {
+    #[prost(bytes = "vec", tag = "1")]
+    pub device: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Protocol {
+    Any = 0,
+    Tcp = 1,
+    Udp = 2,
+    Icmp = 3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct PortRange {
+    #[prost(uint32, tag = "1")]
+    pub first: u32,
+    #[prost(uint32, tag = "2")]
+    pub last: u32,
 }
 
 /// 寻址密钥，分别加密给每位成员。同一密钥可分多条记录发布。

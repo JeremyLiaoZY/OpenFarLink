@@ -230,7 +230,7 @@ async fn suspended_members_can_be_restored() {
     b.node.revoke_admin(&net, &phrase, &a.node.id(), true).unwrap();
     until("C 被暂停", 10, || standing(&c, &net, &c) == Standing::Suspended).await;
     for d in [&b, &c] {
-        b.node.update_member(&net, &d.node.id(), None, None, None).unwrap();
+        b.node.update_member(&net, &d.node.id(), Default::default()).unwrap();
     }
     until("C 恢复", 40, || standing(&c, &net, &c) == Standing::Member).await;
     assert_eq!(standing(&c, &net, &a), Standing::Suspended);

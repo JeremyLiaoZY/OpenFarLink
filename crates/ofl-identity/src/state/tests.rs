@@ -149,8 +149,11 @@ fn admin_revocation() {
     assert_eq!(n.view(T0).standing(&n.admin.public()), Standing::Member);
 
     let device = bytes(&n.admin);
-    let revoke =
-        n.by_root(Kind::AdminRevoke(AdminRevoke { device, created: T0 + 10, honored: vec![honored.0.to_vec()] }));
+    let revoke = n.by_root(Kind::AdminRevoke(AdminRevoke {
+        device,
+        created: T0 + 10,
+        honored: vec![honored.0.to_vec()],
+    }));
     // 失窃密钥在撤销后伪造的移除无效
     n.revoke(&late);
     let v = n.view(T0 + 10);
@@ -165,6 +168,38 @@ fn admin_revocation() {
     let cert = v.new_cert(dev.public(), box_of(&dev), "设备".into(), T0 + 10, None);
     n.set.issue(&second, Kind::MemberCert(cert)).unwrap();
     assert_eq!(n.view(T0 + 10).standing(&dev.public()), Standing::Member);
+}
+
+#[test]
+fn subnets() {
+    let mut n = net();
+    let [first, second] = [(); 2].map(|_| SecretKey::generate());
+    fn cert(n: &mut Net, dev: &SecretKey, list: &[&str], now: u64) {
+        let mut c = n.view(now).new_cert(dev.public(), box_of(dev), "路由".into(), now, None);
+        c.subnets = list.iter().map(|s| s.parse().unwrap()).collect();
+        n.by_admin(Kind::MemberCert(c));
+    }
+    // 与网络地址范围重叠、保留网段和格式错误的不生效
+    let bad = Subnet { ip: u32::from(Ipv4Addr::new(192, 168, 1, 1)), prefix: 24 };
+    cert(&mut n, &first, &["192.168.1.0/24", "10.77.0.0/16", "127.0.0.0/8"], T0);
+    let mut c = n.view(T0).new_cert(first.public(), box_of(&first), "路由".into(), T0 + 1, None);
+    c.subnets.push(bad);
+    n.by_admin(Kind::MemberCert(c));
+    cert(&mut n, &second, &["192.168.1.128/25", "172.16.0.0/12"], T0 + 2);
+    let v = n.view(T0 + 2);
+    let shown = |d: &SecretKey| {
+        v.members[&d.public()].active_subnets.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&first), ["192.168.1.0/24"]);
+    // 与更早发布的网段重叠
+    assert_eq!(shown(&second), ["172.16.0.0/12"]);
+    assert_eq!(v.subnet_owner(Ipv4Addr::new(192, 168, 1, 200)).unwrap().device, first.public());
+    assert_eq!(v.subnet_owner(Ipv4Addr::new(172, 20, 0, 1)).unwrap().device, second.public());
+    assert!(v.subnet_owner(Ipv4Addr::new(8, 8, 8, 8)).is_none());
+    // 续签时保留
+    let renewed = v.renewed(&v.members[&first.public()], T0 + 3);
+    assert_eq!(renewed.subnets.len(), 2);
+    assert!("192.168.1.1/24".parse::<Subnet>().is_err());
 }
 
 #[test]

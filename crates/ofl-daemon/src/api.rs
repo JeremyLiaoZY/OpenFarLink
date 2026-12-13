@@ -9,9 +9,13 @@ use std::{
 
 use anyhow::{Context, bail};
 use ofl_api::{self as api, MAX_LINE, Request, Response};
-use ofl_identity::{PublicKey, SecretKey, Standing, record::RelayMode, state::View};
+use ofl_identity::{
+    PortRange, Protocol, PublicKey, Rule, SecretKey, Selector, Standing, Subnet, record::RelayMode,
+    state::View,
+};
 use ofl_node::{
     InviteOptions, JoinState, Node,
+    network::MemberChange,
     settings::{format_node, parse_node},
 };
 use ofl_transport::Route;
@@ -147,6 +151,69 @@ fn parse_relay(s: &str) -> anyhow::Result<RelayMode> {
     })
 }
 
+/// 访问规则数量上限，策略记录不能过大。
+const MAX_RULES: usize = 256;
+
+fn parse_protocol(s: Option<&str>) -> anyhow::Result<Protocol> {
+    Ok(match s.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "any" | "*") => Protocol::Any,
+        Some("tcp") => Protocol::Tcp,
+        Some("udp") => Protocol::Udp,
+        Some("icmp" | "ping") => Protocol::Icmp,
+        Some(other) => bail!("未知协议 {other}，可用 tcp、udp、icmp"),
+    })
+}
+
+/// 例如 `22,8000-8100`。
+fn parse_ports(s: &str) -> anyhow::Result<Vec<PortRange>> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let parse = |p: &str| p.trim().parse::<u16>().ok().filter(|p| *p != 0);
+        match (parse(first), parse(last)) {
+            (Some(f), Some(l)) if f <= l => out.push(PortRange { first: f.into(), last: l.into() }),
+            _ => bail!("端口 {part} 无效，格式如 22 或 8000-8100"),
+        }
+    }
+    Ok(out)
+}
+
+fn format_ports(ports: &[PortRange]) -> String {
+    let parts: Vec<_> = ports
+        .iter()
+        .map(|r| if r.first == r.last { r.first.to_string() } else { format!("{}-{}", r.first, r.last) })
+        .collect();
+    if parts.is_empty() { "全部".into() } else { parts.join(",") }
+}
+
+fn format_selector(view: &View, s: Option<&Selector>) -> String {
+    match s {
+        None => "*".into(),
+        Some(s) if !s.owner.is_empty() => format!("@{}", s.owner),
+        Some(s) => match PublicKey::from_slice(&s.device) {
+            Some(d) => {
+                view.members.get(&d).map_or_else(|| d.to_string()[..8].to_string(), |m| m.name.clone())
+            }
+            None => "?".into(),
+        },
+    }
+}
+
+fn format_rule(view: &View, r: &Rule) -> api::Rule {
+    api::Rule {
+        from: format_selector(view, r.from.as_ref()),
+        to: format_selector(view, r.to.as_ref()),
+        protocol: match r.protocol() {
+            Protocol::Any => "any",
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+            Protocol::Icmp => "icmp",
+        }
+        .into(),
+        ports: format_ports(&r.ports),
+    }
+}
+
 fn parse_ip(s: Option<String>) -> anyhow::Result<Option<Ipv4Addr>> {
     s.map(|s| s.parse().with_context(|| format!("“{s}”不是 IPv4 地址"))).transpose()
 }
@@ -225,6 +292,19 @@ impl Server {
         let members = view.members.values().map(|m| (m.device, m.name.as_str()));
         let others = view.expired.iter().chain(&view.suspended).map(|d| (*d, ""));
         find("设备", key, members.chain(others))
+    }
+
+    /// `@标签` 表示归属标签，`*` 或省略表示任意设备，其余按设备名称或 ID 查找。
+    fn selector(&self, network: &PublicKey, text: Option<&str>) -> anyhow::Result<Option<Selector>> {
+        Ok(match text.map(str::trim) {
+            None | Some("" | "*") => None,
+            Some(t) if t.starts_with('@') => {
+                Some(Selector { device: Vec::new(), owner: ofl_identity::state::clean_name(&t[1..]) })
+            }
+            Some(t) => {
+                Some(Selector { device: self.device(network, t)?.as_bytes().to_vec(), owner: String::new() })
+            }
+        })
     }
 
     /// 查找待批准的申请。
@@ -318,10 +398,16 @@ impl Server {
                 }
                 node.remove_member(&id, &device)?;
             }
-            Request::Update { network, device, name, owner, ipv4 } => {
+            Request::Update { network, device, name, owner, ipv4, subnets } => {
                 let id = self.network(network.as_deref())?;
                 let device = self.device(&id, &device)?;
-                node.update_member(&id, &device, name, owner, parse_ip(ipv4)?)?;
+                let subnets = subnets
+                    .map(|list| {
+                        list.iter().map(|s| s.parse::<Subnet>().map_err(anyhow::Error::msg)).collect()
+                    })
+                    .transpose()?;
+                let change = MemberChange { name, owner, ipv4: parse_ip(ipv4)?, subnets };
+                node.update_member(&id, &device, change)?;
             }
             Request::AdminAdd { network, device, phrase } => {
                 let id = self.network(network.as_deref())?;
@@ -360,7 +446,15 @@ impl Server {
                     node.set_policy(&network, |p| p.nodes.retain(|n| n.key() != Some(target)))?;
                 }
             }
-            Request::Policy { network, relay, own_nodes_only, cert_days } => {
+            Request::Policy {
+                network,
+                relay,
+                own_nodes_only,
+                cert_days,
+                default_deny,
+                broadcast,
+                broadcast_ports,
+            } => {
                 let relay = relay.map(|r| parse_relay(&r)).transpose()?;
                 if cert_days.is_some_and(|d| !(7..=3650).contains(&d)) {
                     bail!("证书有效期应为 7 到 3650 天");
@@ -373,6 +467,39 @@ impl Server {
                     p.relay = relay.map_or(p.relay, |r| r as i32);
                     p.own_nodes_only = own_nodes_only.unwrap_or(p.own_nodes_only);
                     p.cert_days = cert_days.unwrap_or(p.cert_days);
+                    p.default_deny = default_deny.unwrap_or(p.default_deny);
+                    p.broadcast = broadcast.unwrap_or(p.broadcast);
+                    if let Some(ports) = broadcast_ports {
+                        p.broadcast_ports = ports.into_iter().map(u32::from).collect();
+                    }
+                })?;
+            }
+            Request::RuleAdd { network, from, to, protocol, ports } => {
+                let id = self.network(network.as_deref())?;
+                let protocol = parse_protocol(protocol.as_deref())?;
+                let ports = ports.as_deref().map(parse_ports).transpose()?.unwrap_or_default();
+                if !ports.is_empty() && !matches!(protocol, Protocol::Tcp | Protocol::Udp) {
+                    bail!("指定端口时，协议须为 tcp 或 udp");
+                }
+                let rule = Rule {
+                    from: self.selector(&id, from.as_deref())?,
+                    to: self.selector(&id, to.as_deref())?,
+                    protocol: protocol as i32,
+                    ports,
+                };
+                if self.view(&id)?.policy.rules.len() >= MAX_RULES {
+                    bail!("规则不能超过 {MAX_RULES} 条");
+                }
+                node.set_policy(&id, |p| p.rules.push(rule))?;
+            }
+            Request::RuleRemove { network, index } => {
+                let id = self.network(network.as_deref())?;
+                let count = self.view(&id)?.policy.rules.len();
+                if !(1..=count).contains(&index) {
+                    bail!("没有第 {index} 条规则，共 {count} 条");
+                }
+                node.set_policy(&id, |p| {
+                    p.rules.remove(index - 1);
                 })?;
             }
             Request::Settings => {
@@ -420,6 +547,7 @@ impl Server {
         let (me, settings) = (node.id(), node.settings());
         let peers = node.status();
         let mut notices = self.nics.errors();
+        let names = self.nics.names();
         let networks: Vec<_> = node.networks().each(|id, n| {
             let v = &n.view;
             let name = v.genesis.as_ref().map(|g| g.name.clone()).unwrap_or_default();
@@ -459,6 +587,14 @@ impl Server {
                         fingerprint: m.device.fingerprint(),
                         ipv4: m.ipv4.filter(|_| !m.ipv4_conflict).map(|ip| ip.to_string()),
                         ipv6: m.ipv6.to_string(),
+                        dns_name: names.devices.get(&(*id, m.device)).cloned(),
+                        subnets: m.subnets.iter().map(ToString::to_string).collect(),
+                        inactive_subnets: m
+                            .subnets
+                            .iter()
+                            .filter(|s| !m.active_subnets.contains(s))
+                            .map(ToString::to_string)
+                            .collect(),
                         admin: m.admin,
                         me: m.device == me,
                         standing: match m.kind {
@@ -495,6 +631,7 @@ impl Server {
                 admin: v.admins.contains(&me),
                 standing: standing_name(v.standing(&me)).into(),
                 interface: self.nics.name(id),
+                domain: names.domains.get(id).cloned(),
                 members,
                 requests: n
                     .requests()
@@ -515,6 +652,15 @@ impl Server {
                 nodes: v.policy.nodes.iter().map(format_node).collect(),
                 relay: relay_name(v.policy.relay).into(),
                 own_nodes_only: v.policy.own_nodes_only,
+                default_deny: v.policy.default_deny,
+                rules: v.policy.rules.iter().map(|r| format_rule(v, r)).collect(),
+                broadcast: v.policy.broadcast,
+                broadcast_ports: v
+                    .policy
+                    .broadcast_ports
+                    .iter()
+                    .filter_map(|p| u16::try_from(*p).ok())
+                    .collect(),
                 name,
             }
         });

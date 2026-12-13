@@ -1,9 +1,11 @@
 //! 后台服务 `ofld`：运行节点，管理虚拟网卡，并为命令行 `ofl` 提供本地接口。
 
 mod api;
+mod dns;
 mod log;
 mod nics;
 mod platform;
+mod routes;
 mod service;
 
 use std::{
@@ -74,6 +76,9 @@ pub struct RunArgs {
     /// 不创建虚拟网卡，用于测试
     #[arg(long, hide = true)]
     no_interface: bool,
+    /// 不修改系统的 DNS 设置，用于在网络命名空间中测试
+    #[arg(long, hide = true)]
+    no_dns_config: bool,
     /// 允许把私有地址当作公网地址，用于测试
     #[arg(long, hide = true)]
     allow_private: bool,
@@ -109,7 +114,8 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     let (node, incoming) = start_node(&args, store).await?;
     let node = Arc::new(node);
     tracing::info!("设备 ID {}，状态目录 {}", node.id(), dir.display());
-    let nics = Arc::new(nics::Nics::new(node.clone(), !args.no_interface && !args.public_only));
+    let nics =
+        Arc::new(nics::Nics::new(node.clone(), !args.no_interface && !args.public_only, !args.no_dns_config));
     let server = api::Server { node: node.clone(), nics: nics.clone(), public_only: args.public_only };
     let watching = async {
         loop {
@@ -128,6 +134,12 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
         _ = stop => Ok(()),
     };
     tracing::info!("正在停止");
+    if !args.no_dns_config {
+        platform::dns_remove(None).await;
+    }
+    if nics.has_router() {
+        let _ = platform::router(&[]).await;
+    }
     node.shutdown().await;
     result
 }

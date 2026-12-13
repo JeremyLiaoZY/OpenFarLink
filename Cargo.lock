@@ -1934,6 +1934,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fastrand",
+ "if-addrs",
  "ofl-api",
  "ofl-identity",
  "ofl-net",
@@ -1983,6 +1984,7 @@ dependencies = [
 name = "ofl-net"
 version = "0.1.0"
 dependencies = [
+ "idna",
  "tun-rs",
 ]
 

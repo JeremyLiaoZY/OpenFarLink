@@ -242,6 +242,7 @@ mod windows {
             let name = format!("name={rule}");
             let _ = tool("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &name]);
         }
+        crate::runtime()?.block_on(platform::dns_remove(None));
         println!("服务已删除。密钥和网络数据保留在 {}", platform::state_dir().display());
         Ok(())
     }

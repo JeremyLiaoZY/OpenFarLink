@@ -91,6 +91,9 @@ enum Command {
     /// 管理协助节点
     #[command(subcommand)]
     Node(NodeCommand),
+    /// 管理访问规则。默认拒绝时，只放行规则允许的访问
+    #[command(subcommand)]
+    Rule(RuleCommand),
     /// 修改网络策略
     Policy {
         /// 允许的转发：any、members（仅同网络设备）或 none
@@ -102,6 +105,15 @@ enum Command {
         /// 成员证书的有效天数
         #[arg(long)]
         cert_days: Option<u32>,
+        /// 设备之间默认允许还是拒绝访问：allow 或 deny。拒绝时用 ofl rule add 放行
+        #[arg(long, value_parser = parse_default)]
+        default: Option<bool>,
+        /// 转发广播和组播，用于局域网游戏和设备发现：on 或 off
+        #[arg(long, value_parser = parse_switch)]
+        broadcast: Option<bool>,
+        /// 除 mDNS 和 SSDP 外，另外转发的 UDP 广播端口，以逗号分隔
+        #[arg(long, value_delimiter = ',')]
+        broadcast_ports: Option<Vec<u16>>,
     },
     /// 显示恢复短语
     Phrase,
@@ -126,6 +138,12 @@ enum MemberCommand {
         owner: Option<String>,
         #[arg(long)]
         ip: Option<String>,
+        /// 批准该设备发布的网段，例如 192.168.1.0/24，可重复。替换原有的全部网段
+        #[arg(long = "subnet")]
+        subnets: Vec<String>,
+        /// 取消该设备发布的全部网段
+        #[arg(long, conflicts_with = "subnets")]
+        no_subnets: bool,
     },
     /// 恢复证书过期或已暂停的设备
     Restore { device: String },
@@ -159,6 +177,37 @@ enum NodeCommand {
         #[arg(long)]
         local: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum RuleCommand {
+    /// 列出访问规则
+    List,
+    /// 添加规则，例如 ofl rule add --from @小王 --to nas --proto tcp --port 22,445
+    Add {
+        /// 访问方：设备名或 ID，@标签 表示该归属的所有设备，省略表示任意设备
+        #[arg(long)]
+        from: Option<String>,
+        /// 被访问方，格式同上
+        #[arg(long)]
+        to: Option<String>,
+        /// tcp、udp 或 icmp，省略表示任意协议
+        #[arg(long)]
+        proto: Option<String>,
+        /// 目标端口，例如 22,8000-8100，省略表示全部端口
+        #[arg(long)]
+        port: Option<String>,
+    },
+    /// 按 ofl rule list 中的序号删除规则
+    Remove { index: usize },
+}
+
+fn parse_default(s: &str) -> Result<bool, String> {
+    match s {
+        "deny" => Ok(true),
+        "allow" => Ok(false),
+        _ => Err("应为 allow 或 deny".into()),
+    }
 }
 
 fn parse_switch(s: &str) -> Result<bool, String> {
@@ -278,14 +327,20 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let request = Request::Remove { network, device };
             client.done(request, "已移除。在线设备会立即断开与它的连接，离线设备在上线后断开")?;
         }
-        Command::Member(MemberCommand::Set { device, name, owner, ip }) => {
-            if name.is_none() && owner.is_none() && ip.is_none() {
-                bail!("请指定 --name、--owner 或 --ip");
+        Command::Member(MemberCommand::Set { device, name, owner, ip, subnets, no_subnets }) => {
+            let subnets = (no_subnets || !subnets.is_empty()).then_some(subnets);
+            if name.is_none() && owner.is_none() && ip.is_none() && subnets.is_none() {
+                bail!("请指定 --name、--owner、--ip 或 --subnet");
             }
-            client.done(Request::Update { network, device, name, owner, ipv4: ip }, "已修改")?;
+            let routes = subnets.as_ref().is_some_and(|s| !s.is_empty());
+            client.done(Request::Update { network, device, name, owner, ipv4: ip, subnets }, "已修改")?;
+            if routes {
+                println!("还需在该设备上运行 ofl set subnet-routing on，它才会为其他成员转发");
+            }
         }
         Command::Member(MemberCommand::Restore { device }) => {
-            let request = Request::Update { network, device, name: None, owner: None, ipv4: None };
+            let request =
+                Request::Update { network, device, name: None, owner: None, ipv4: None, subnets: None };
             client.done(request, "已重新签发证书")?;
         }
         Command::Admin(AdminCommand::Add { device }) => {
@@ -308,11 +363,51 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Node(NodeCommand::Remove { id, local }) => {
             client.done(Request::NodeRemove { network, id, local }, "已移除节点")?;
         }
-        Command::Policy { relay, own_nodes_only, cert_days } => {
-            if relay.is_none() && own_nodes_only.is_none() && cert_days.is_none() {
+        Command::Policy { relay, own_nodes_only, cert_days, default, broadcast, broadcast_ports } => {
+            if relay.is_none()
+                && own_nodes_only.is_none()
+                && cert_days.is_none()
+                && default.is_none()
+                && broadcast.is_none()
+                && broadcast_ports.is_none()
+            {
                 bail!("请指定要修改的项目，见 ofl policy --help");
             }
-            client.done(Request::Policy { network, relay, own_nodes_only, cert_days }, "网络策略已更新")?;
+            let request = Request::Policy {
+                network,
+                relay,
+                own_nodes_only,
+                cert_days,
+                default_deny: default,
+                broadcast,
+                broadcast_ports,
+            };
+            client.done(request, "网络策略已更新")?;
+            if default == Some(true) {
+                println!("设备之间默认不能访问，本机发起的连接不受影响。用 ofl rule add 放行需要的访问");
+            }
+        }
+        Command::Rule(RuleCommand::List) => {
+            let status = client.status()?;
+            let net = pick(&status, network.as_deref())?;
+            let default = if net.default_deny { "拒绝" } else { "允许" };
+            println!("网络 {}：设备之间默认{default}访问", net.name);
+            if net.rules.is_empty() {
+                println!("  没有规则");
+            }
+            for (i, r) in net.rules.iter().enumerate() {
+                println!("  {:>3}. {} → {}  {}  端口 {}", i + 1, r.from, r.to, r.protocol, r.ports);
+            }
+            if !net.default_deny && !net.rules.is_empty() {
+                println!("规则只在默认拒绝时起作用，用 ofl policy --default deny 开启");
+            }
+        }
+        Command::Rule(RuleCommand::Add { from, to, proto, port }) => {
+            let request = Request::RuleAdd { network, from, to, protocol: proto, ports: port };
+            client.done(request, "规则已添加")?;
+        }
+        Command::Rule(RuleCommand::Remove { index }) => {
+            client.done(Request::RuleRemove { network, index }, "规则已删除")?;
         }
         Command::Phrase => {
             let Response::Phrase { phrase } = client.call(&Request::Phrase { network })? else {
@@ -415,6 +510,19 @@ fn join(client: &Client, link: String, no_wait: bool) -> anyhow::Result<()> {
     }
 }
 
+/// 与后台服务选择网络的方式一致：名称、ID 开头，或唯一的网络。
+fn pick<'a>(status: &'a Status, key: Option<&str>) -> anyhow::Result<&'a Network> {
+    let found: Vec<_> = match key {
+        Some(k) => status.networks.iter().filter(|n| n.name == k || n.id.starts_with(k)).collect(),
+        None => status.networks.iter().collect(),
+    };
+    match found[..] {
+        [n] => Ok(n),
+        [] => bail!("没有找到该网络"),
+        _ => bail!("有多个网络，请用 --network 指定"),
+    }
+}
+
 fn days_left(expires: u64) -> i64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     (expires as i64 - now as i64) / 86400
@@ -448,6 +556,14 @@ fn print_member(m: &Member) {
     if let Some(reason) = m.reason.as_ref().filter(|_| !m.me) {
         println!("  {}└ {reason}", " ".repeat(20));
     }
+    if !m.subnets.is_empty() {
+        let inactive = if m.inactive_subnets.is_empty() {
+            String::new()
+        } else {
+            format!("（{} 与其他网段重叠，未生效）", m.inactive_subnets.join("、"))
+        };
+        println!("  {}└ 发布网段 {}{inactive}", " ".repeat(20), m.subnets.join("、"));
+    }
     if matches!(&m.standing[..], "member" | "provisional") && days_left(m.expires) < 30 {
         println!("  {}└ 证书将在 {} 天后过期", " ".repeat(20), days_left(m.expires));
     }
@@ -455,7 +571,8 @@ fn print_member(m: &Member) {
 
 fn print_network(n: &Network) {
     let interface = n.interface.as_deref().map(|i| format!("，网卡 {i}")).unwrap_or_default();
-    println!("\n网络 {}  {}（ID {}{interface}）", n.name, n.range, &n.id[..8]);
+    let domain = n.domain.as_deref().map(|d| format!("，域名 {d}")).unwrap_or_default();
+    println!("\n网络 {}  {}（ID {}{interface}{domain}）", n.name, n.range, &n.id[..8]);
     n.members.iter().for_each(print_member);
     for r in &n.requests {
         println!("  待批准：{}，指纹 {}", r.name, r.fingerprint);
@@ -473,6 +590,12 @@ fn print_network(n: &Network) {
         };
         let nodes = if n.own_nodes_only { "，只使用自己的节点" } else { "" };
         println!("  策略：{relay}{nodes}");
+    }
+    if n.default_deny {
+        println!("  访问控制：默认拒绝，{} 条规则，用 ofl rule list 查看", n.rules.len());
+    }
+    if n.broadcast {
+        println!("  转发广播和组播");
     }
 }
 

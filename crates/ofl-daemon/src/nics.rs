@@ -2,8 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::{Arc, Mutex},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ use ofl_net::VirtualNic;
 use ofl_node::{Incoming, Node};
 use tokio::{sync::mpsc, task::AbortHandle};
 
-use crate::platform;
+use crate::{dns::Names, platform, routes::Routes};
 
 /// 创建失败后的重试间隔。
 const RETRY: Duration = Duration::from_secs(30);
@@ -28,24 +28,55 @@ struct Active {
     name: String,
     nic: Arc<VirtualNic>,
     task: AbortHandle,
+    dns: AbortHandle,
+    /// 已让系统交给本机解析的域名。
+    domain: Option<String>,
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
         self.task.abort();
+        self.dns.abort();
     }
 }
 
 pub struct Nics {
     node: Arc<Node>,
     enabled: bool,
+    /// 是否修改系统的 DNS 设置。
+    dns_config: bool,
     active: Mutex<HashMap<PublicKey, Active>>,
     errors: Mutex<HashMap<PublicKey, String>>,
+    names: Arc<RwLock<Names>>,
+    /// 未能配置设备名解析的网络。
+    dns_failed: Mutex<BTreeSet<PublicKey>>,
+    /// 子网路由的问题。
+    route_notices: Mutex<Vec<String>>,
+    router: std::sync::atomic::AtomicBool,
 }
 
 impl Nics {
-    pub fn new(node: Arc<Node>, enabled: bool) -> Self {
-        Self { node, enabled, active: Mutex::default(), errors: Mutex::default() }
+    pub fn new(node: Arc<Node>, enabled: bool, dns_config: bool) -> Self {
+        Self {
+            node,
+            enabled,
+            dns_config,
+            active: Mutex::default(),
+            errors: Mutex::default(),
+            names: Arc::default(),
+            dns_failed: Mutex::default(),
+            route_notices: Mutex::default(),
+            router: Default::default(),
+        }
+    }
+
+    /// 本机是否可能设置过转发规则，停止时需要撤销。
+    pub fn has_router(&self) -> bool {
+        self.router.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn names(&self) -> Names {
+        self.names.read().unwrap().clone()
     }
 
     pub fn name(&self, network: &PublicKey) -> Option<String> {
@@ -53,7 +84,13 @@ impl Nics {
     }
 
     pub fn errors(&self) -> Vec<String> {
-        self.errors.lock().unwrap().values().cloned().collect()
+        let mut out: Vec<_> = self.errors.lock().unwrap().values().cloned().collect();
+        if !self.dns_failed.lock().unwrap().is_empty() {
+            let hint = if cfg!(windows) { "请检查 DNS Client 服务" } else { "需要 systemd-resolved" };
+            out.push(format!("未能配置设备名解析，只能用 IP 地址访问（{hint}）"));
+        }
+        out.extend(self.route_notices.lock().unwrap().iter().cloned());
+        out
     }
 
     fn desired(&self) -> BTreeMap<PublicKey, Addresses> {
@@ -73,10 +110,17 @@ impl Nics {
             return std::future::pending().await;
         }
         let mut changed = self.node.networks().changed.subscribe();
+        let mut settings = self.node.watch_settings();
         let mut known = BTreeSet::new();
+        let mut routes = Routes::default();
+        // 清理上次运行留下的解析规则
+        if self.dns_config {
+            platform::dns_remove(None).await;
+        }
         loop {
             changed.borrow_and_update();
             let desired = self.desired();
+            *self.names.write().unwrap() = Names::build(&self.node);
             let removed: Vec<_> = {
                 let mut active = self.active.lock().unwrap();
                 let stale: Vec<_> = active
@@ -87,7 +131,12 @@ impl Nics {
                 stale.iter().filter_map(|id| active.remove(id)).collect()
             };
             if !removed.is_empty() {
-                removed.iter().for_each(|a| tracing::info!("移除虚拟网卡 {}", a.name));
+                for a in &removed {
+                    tracing::info!("移除虚拟网卡 {}", a.name);
+                    if self.dns_config {
+                        platform::dns_remove(Some(&a.name)).await;
+                    }
+                }
                 drop(removed);
                 // 等读取任务结束，网卡才真正释放
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -98,6 +147,7 @@ impl Nics {
                 platform::firewall_remove(&interface_name(&id)).await;
             }
             self.errors.lock().unwrap().retain(|id, _| desired.contains_key(id));
+            self.dns_failed.lock().unwrap().retain(|id| desired.contains_key(id));
             for (id, addresses) in desired {
                 if self.active.lock().unwrap().contains_key(&id) {
                     continue;
@@ -112,8 +162,11 @@ impl Nics {
                             platform::firewall_allow(&interface_name(&id), ip, prefix).await;
                         }
                         let task = tokio::spawn(forward(self.node.clone(), id, nic.clone())).abort_handle();
+                        let server = addresses.ipv4.map_or(IpAddr::V6(addresses.ipv6), |a| a.0.into());
+                        let dns = tokio::spawn(crate::dns::serve(self.names.clone(), server)).abort_handle();
                         self.errors.lock().unwrap().remove(&id);
-                        self.active.lock().unwrap().insert(id, Active { addresses, name, nic, task });
+                        let active = Active { addresses, name, nic, task, dns, domain: None };
+                        self.active.lock().unwrap().insert(id, active);
                         known.insert(id);
                     }
                     Err(e) => {
@@ -124,9 +177,52 @@ impl Nics {
                     }
                 }
             }
+            self.configure_dns().await;
+            let nics = self.active.lock().unwrap().iter().map(|(id, a)| (*id, a.name.clone())).collect();
+            routes.apply(&self.node, &nics).await;
+            self.router.fetch_or(routes.routing(), std::sync::atomic::Ordering::Relaxed);
+            let mut notices: Vec<_> = routes
+                .skipped
+                .iter()
+                .map(|s| format!("其他成员发布的网段 {s} 与本机所在局域网重叠，无法访问"))
+                .collect();
+            notices.extend(routes.router_error.iter().map(|e| format!("未能为其他成员转发到本机网段：{e}")));
+            *self.route_notices.lock().unwrap() = notices;
+            settings.borrow_and_update();
             tokio::select! {
                 _ = changed.changed() => {}
+                _ = settings.changed() => {}
                 _ = tokio::time::sleep(RETRY) => {}
+            }
+        }
+    }
+
+    /// 让系统把各网络域名的查询交给本机。域名变化时重新设置，失败时稍后重试。
+    async fn configure_dns(&self) {
+        if !self.dns_config {
+            return;
+        }
+        let domains = self.names.read().unwrap().domains.clone();
+        let todo: Vec<_> = self
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, a)| {
+                let domain = domains.get(id)?;
+                let server = a.addresses.ipv4.map_or(IpAddr::V6(a.addresses.ipv6), |v| v.0.into());
+                (a.domain.as_ref() != Some(domain)).then(|| (*id, a.name.clone(), domain.clone(), server))
+            })
+            .collect();
+        for (id, nic, domain, server) in todo {
+            if platform::dns_configure(&nic, &domain, server).await {
+                tracing::info!("设备名解析已启用：*.{domain}");
+                self.dns_failed.lock().unwrap().remove(&id);
+                if let Some(a) = self.active.lock().unwrap().get_mut(&id) {
+                    a.domain = Some(domain);
+                }
+            } else if self.dns_failed.lock().unwrap().insert(id) {
+                tracing::warn!("未能配置 *.{domain} 的解析，只能用 IP 地址访问该网络的设备");
             }
         }
     }

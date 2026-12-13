@@ -79,6 +79,9 @@ pub enum Request {
         name: Option<String>,
         owner: Option<String>,
         ipv4: Option<String>,
+        /// 批准该设备发布的网段，替换原有的全部网段。空列表表示取消。
+        #[serde(default)]
+        subnets: Option<Vec<String>>,
     },
     AdminAdd {
         network: Option<String>,
@@ -108,6 +111,27 @@ pub enum Request {
         relay: Option<String>,
         own_nodes_only: Option<bool>,
         cert_days: Option<u32>,
+        #[serde(default)]
+        default_deny: Option<bool>,
+        #[serde(default)]
+        broadcast: Option<bool>,
+        #[serde(default)]
+        broadcast_ports: Option<Vec<u16>>,
+    },
+    /// 添加访问规则。设备可用名称或 ID 指定，`@标签` 表示归属标签，省略表示任意设备。
+    RuleAdd {
+        network: Option<String>,
+        from: Option<String>,
+        to: Option<String>,
+        /// `tcp`、`udp`、`icmp`，省略表示任意协议。
+        protocol: Option<String>,
+        /// 例如 `22,8000-8100`，省略表示全部端口。
+        ports: Option<String>,
+    },
+    /// 按 `ofl rule list` 中的序号删除，从 1 开始。
+    RuleRemove {
+        network: Option<String>,
+        index: usize,
     },
     Settings,
     Set {
@@ -154,12 +178,32 @@ pub struct Network {
     /// 本机的成员状态。正常时为 `member`。
     pub standing: String,
     pub interface: Option<String>,
+    /// 设备名的后缀，例如 `home.ofl.internal`。
+    #[serde(default)]
+    pub domain: Option<String>,
     pub members: Vec<Member>,
     pub requests: Vec<JoinRequest>,
     pub invites: Vec<Invite>,
     pub nodes: Vec<String>,
     pub relay: String,
     pub own_nodes_only: bool,
+    #[serde(default)]
+    pub default_deny: bool,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub broadcast: bool,
+    #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
+}
+
+/// 访问规则的文字说明。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    pub from: String,
+    pub to: String,
+    pub protocol: String,
+    pub ports: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -170,6 +214,14 @@ pub struct Member {
     pub fingerprint: String,
     pub ipv4: Option<String>,
     pub ipv6: String,
+    /// 完整的设备名，例如 `nas.home.ofl.internal`。
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    /// 已批准发布的网段，以及其中因重叠而未生效的。
+    #[serde(default)]
+    pub subnets: Vec<String>,
+    #[serde(default)]
+    pub inactive_subnets: Vec<String>,
     pub admin: bool,
     pub me: bool,
     /// `member`、`provisional`、`revoked`、`expired` 或 `suspended`。

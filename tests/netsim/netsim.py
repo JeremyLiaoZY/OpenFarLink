@@ -17,6 +17,7 @@ import os
 import random
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -209,9 +210,7 @@ class Internet(threading.Thread):
         data = bytes(p[28:])
         if self.capture is not None:
             self.capture.append((name, src, dst, data))
-        if src[0] != host.ip:
-            return []
-        # 同一局域网内直接到达，包括组播
+        # 同一局域网内直接到达，包括组播。转发其他网段的包时源地址不是本机
         if host.lan:
             near = [(f, n) for f, (n, h) in links.items() if h.lan == host.lan and f != fd]
             multicast = 224 <= int(dst[0].split(".")[0]) < 240
@@ -219,6 +218,8 @@ class Internet(threading.Thread):
                     if (multicast or links[f][1].ip == dst[0]) and frozenset((n, name)) not in self.blocked]
             if hits or multicast:
                 return hits
+        if src[0] != host.ip:
+            return []
         if dst == (host.gateway, 5351) and host.nat and host.nat.portmap:
             reply = host.nat.pmp(src, data)
             return [(0.001, fd, udp(dst, src, reply))] if reply else []
@@ -243,12 +244,13 @@ def home(i, mapping="stable", **nat):
 class Lab:
     """默认有一个公网节点 helper，凭口令使用。"""
 
-    def __init__(self, bins, *, public=None, relay=True, settings=None, args=None, **kw):
+    def __init__(self, bins, *, public=None, relay=True, settings=None, args=None, plain=None, **kw):
+        """plain 中的主机不运行 OpenFarLink。"""
         net = {k: kw.pop(k) for k in ("delay", "loss", "mtu") if k in kw}
         self.bins, self.devices, self.relay = bins, kw, relay
         self.public = {"helper": Host("203.0.113.10")} if public is None else public
         self.net_args, self.settings, self.args = net, settings or {}, args or {}
-        self.procs, self.hosts = {}, self.public | self.devices
+        self.procs, self.hosts = {}, self.public | self.devices | (plain or {})
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -257,7 +259,7 @@ class Lab:
                 sh(f"ip netns add {ns(name)}")
             self.net = self.connect()
             self.net.start()
-            for name in self.hosts:
+            for name in self.public | self.devices:
                 self.start(name)
             if "helper" in self.public:
                 self.ofl("helper", "set", "node-password", PASSWORD)
@@ -290,7 +292,8 @@ class Lab:
     def start(self, name):
         """已有状态时相当于重启。"""
         host = self.hosts[name]
-        args = ["--state-dir", self.path(name), "--socket", self.path(name + ".sock"), "--no-ipv6"]
+        # 命名空间中的 resolvectl 会改到主机的 DNS 设置
+        args = ["--state-dir", self.path(name), "--socket", self.path(name + ".sock"), "--no-ipv6", "--no-dns-config"]
         args += ["--public-only", "--port", "7000"] if name in self.public else []
         args += self.args.get(name, [])
         # 测试地址属于保留网段，需要显式允许
@@ -448,6 +451,54 @@ class Session:
         n, worst = out.split()
         assert float(worst) < limit, f"停顿 {worst} 秒，过长"
         print(f"  同一 TCP 连接完成 {n} 次往返，最长停顿 {worst} 秒")
+
+
+DIG = """
+import socket, struct, sys
+name, server = sys.argv[1], sys.argv[2]
+q = struct.pack('!6H', 7, 0x100, 1, 0, 0, 0)
+q += b''.join(bytes([len(p)]) + p.encode() for p in name.split('.')) + b'\\0' + struct.pack('!HH', 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.sendto(q, (server, 53))
+r = s.recv(512)
+print(r[3] & 15, socket.inet_ntoa(r[-4:]) if r[7] else '-')
+"""
+
+
+UDP_ECHO = """
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('0.0.0.0', 9000))
+print('ready', flush=True)
+while True:
+    d, a = s.recvfrom(2048)
+    with open(sys.argv[1], 'a') as f:
+        f.write(a[0] + '\\n')
+    s.sendto(d, a)
+"""
+
+UDP_ASK = """
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+s.sendto(b'hello', (sys.argv[1], 9000))
+d, a = s.recvfrom(2048)
+print(a[0] if d == b'hello' else '-')
+"""
+
+
+def udp_echo(at, ip):
+    """从 at 向 ip 的 9000 端口发一个 UDP 包，返回是否收到来自 ip 的回复。"""
+    out = subprocess.run(in_ns(at, "python3", "-c", UDP_ASK, ip), capture_output=True, text=True)
+    return out.stdout.strip() == ip
+
+
+def dig(lab, at, name):
+    """向 at 本机的设备名解析服务查询 A 记录，返回 (rcode, 地址)。"""
+    out = subprocess.run(in_ns(at, "python3", "-c", DIG, name, lab.ip(at)), capture_output=True, text=True)
+    rcode, addr = out.stdout.split()
+    return int(rcode), addr
 
 
 def pair(lab):
@@ -722,6 +773,74 @@ def small_mtu(bins):
         lab.expect_ping("a", "b")
 
 
+def names(bins):
+    """用设备名查询其他设备的虚拟地址。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        name = lab.member("a", "b")["dns_name"]
+        assert name == "device-b.homenet.ofl.internal", name
+        lab.until("设备名解析可用", 10, lambda: dig(lab, "a", name) == (0, lab.ip("b")))
+        assert dig(lab, "a", name.upper()) == (0, lab.ip("b")), "应不区分大小写"
+        assert dig(lab, "a", "nobody.homenet.ofl.internal")[0] == 3
+        assert dig(lab, "a", "example.com")[0] == 5
+        print(f"  {name} → {lab.ip('b')}")
+
+
+def access_rules(bins):
+    """默认拒绝时，只放行规则允许的访问；本机发起的连接的回包不受影响。"""
+    with Lab(bins, a=home(1), b=home(2)) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 20)
+        lab.ofl("a", "policy", "--default", "deny")
+        lab.until("b 收到策略", 10, lambda: lab.status("b")["networks"][0]["default_deny"])
+        assert lab.ping("a", "b", count=3)[0] == 0, "默认拒绝时不应能 ping 通"
+        lab.ofl("a", "rule", "add", "--to", "device-b", "--proto", "icmp")
+        took = lab.until("规则生效", 10, lambda: lab.ping("a", "b", count=2, interval=0.2)[0] == 2)
+        print(f"  添加规则后 {took:.1f} 秒内 a 可以 ping 通 b")
+        assert lab.ping("b", "a", count=3)[0] == 0, "规则只允许访问 b"
+        lab.ofl("a", "rule", "add", "--to", "device-b", "--proto", "tcp", "--port", "9000")
+        lab.until("b 收到第二条规则", 10, lambda: len(lab.status("b")["networks"][0]["rules"]) == 2)
+        tcp = lab.tcp("a", "b", 3)
+        tcp.finish(2)
+        lab.ofl("a", "policy", "--default", "allow")
+        lab.until("恢复默认允许", 10, lambda: lab.ping("b", "a", count=2, interval=0.2)[0] == 2)
+
+
+def subnet_routes(bins):
+    """经 b 访问其局域网中没有安装客户端的设备。"""
+    # 没有这两个工具时无法做源地址转换，只检查包能经 b 到达
+    translate = bool(shutil.which("nft") or shutil.which("iptables"))
+    nat = Nat("198.51.100.2")
+    lan = {"b": Host("192.168.2.2", nat, "lan2")}
+    with Lab(bins, a=home(1), **lan, plain={"nas": Host("192.168.2.3", nat, "lan2")}) as lab:
+        pair(lab)
+        lab.wait("a", "b", "直连", 20)
+        seen = lab.path("nas-seen")
+        server = subprocess.Popen(in_ns("nas", "python3", "-c", UDP_ECHO, seen), stdout=subprocess.PIPE)
+
+        def arrived():
+            udp_echo("a", "192.168.2.3")
+            return os.path.exists(seen)
+
+        try:
+            server.stdout.readline()
+            lab.ofl("a", "member", "set", "device-b", "--subnet", "192.168.2.0/24")
+            time.sleep(3)
+            assert not arrived(), "b 未开启转发时不应能访问"
+            lab.ofl("b", "set", "subnet-routing", "on")
+            if translate:
+                took = lab.until("经 b 访问 nas", 30, lambda: udp_echo("a", "192.168.2.3"))
+                print(f"  开启后 {took:.1f} 秒内可以访问 192.168.2.3")
+            else:
+                took = lab.until("包经 b 到达 nas", 30, arrived)
+                with open(seen) as f:
+                    assert f.read().split()[0] == lab.ip("a"), "未做转换时，源地址应为 a 的虚拟地址"
+                print(f"  开启后 {took:.1f} 秒内包经 b 到达 192.168.2.3（本机没有 nft 和 iptables，未验证源地址转换）")
+            assert lab.member("a", "b")["subnets"] == ["192.168.2.0/24"]
+        finally:
+            server.kill()
+
+
 def idle_mapping(bins):
     """NAT 很快清除空闲映射时，连接仍能保持。"""
     with Lab(bins, a=home(1), b=home(2)) as lab:
@@ -739,7 +858,7 @@ def idle_mapping(bins):
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, switch_network, sleeping,
-    small_mtu, private, restart, idle_mapping, steady)}
+    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes)}
 
 
 def main():

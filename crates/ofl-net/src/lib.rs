@@ -1,5 +1,7 @@
 //! 虚拟网卡的平台适配。Windows 使用 Wintun，Linux 使用内核 TUN，都需要管理员权限。
 
+pub mod dns;
+
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},

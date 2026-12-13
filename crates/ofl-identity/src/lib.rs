@@ -12,7 +12,7 @@ pub mod state;
 pub use discovery::DiscoveryKey;
 pub use invite::{AdminContact, InviteLink, JoinResponse, Preauthorized};
 pub use key::{Error, PublicKey, SecretKey};
-pub use record::{NodeRef, RecordId, RecordSet, SignedRecord};
+pub use record::{NodeRef, PortRange, Protocol, RecordId, RecordSet, Rule, Selector, SignedRecord, Subnet};
 pub use seal::{BoxPublic, BoxSecret};
 pub use state::{Invite, Member, MemberKind, Standing, View};
 

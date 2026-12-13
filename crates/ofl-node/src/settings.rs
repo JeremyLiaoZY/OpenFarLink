@@ -56,6 +56,8 @@ pub struct Settings {
     pub port_mapping: bool,
     /// 在局域网中广播匿名标识，以便互相发现。
     pub lan_discovery: bool,
+    /// 为其他成员转发到管理员批准的本机网段（设计文档 8.5）。
+    pub subnet_routing: bool,
 }
 
 /// 程序预置的种子节点。首批节点确定后填写（设计文档第 15 节）。
@@ -79,6 +81,7 @@ impl Default for Settings {
             strangers_monthly_mb: 1000,
             port_mapping: true,
             lan_discovery: true,
+            subnet_routing: false,
         }
     }
 }

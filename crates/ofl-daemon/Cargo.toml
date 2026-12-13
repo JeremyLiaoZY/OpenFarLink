@@ -20,6 +20,7 @@ anyhow.workspace = true
 clap.workspace = true
 fastrand.workspace = true
 ofl-api.workspace = true
+if-addrs.workspace = true
 ofl-identity.workspace = true
 ofl-net.workspace = true
 ofl-node.workspace = true

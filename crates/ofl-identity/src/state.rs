@@ -12,7 +12,7 @@ use crate::{
     BoxPublic, BoxSecret, DiscoveryKey, PublicKey, RecordId, SignedRecord,
     record::{
         CLOCK_SKEW, DiscoveryKeys, Genesis, InviteGrant, Kind, MemberCert, Policy, Presence, RecordSet,
-        SealedKey, ipv4,
+        SealedKey, Subnet, ipv4,
     },
     sha256,
 };
@@ -45,6 +45,10 @@ pub struct Member {
     /// 证书中的 IPv4 已被更早加入的设备占用，需要管理员重新分配。
     pub ipv4_conflict: bool,
     pub ipv6: Ipv6Addr,
+    /// 证书中批准发布的网段。
+    pub subnets: Vec<Subnet>,
+    /// 实际生效的网段：与网络地址范围或更早发布的网段重叠的不生效。
+    pub active_subnets: Vec<Subnet>,
     pub kind: MemberKind,
     pub admin: bool,
     pub expires: u64,
@@ -172,6 +176,7 @@ impl View {
         v.collect_certs(set, now);
         v.collect_claims(set, now);
         v.resolve_ipv4();
+        v.resolve_subnets();
         v.collect_shared(set, now);
         v
     }
@@ -250,6 +255,7 @@ impl View {
                 issued: c.created,
                 expires: c.created + CLAIM_VALID,
                 invite: e.signer.as_bytes().to_vec(),
+                subnets: Vec::new(),
             };
             // 同一设备的多份申请取编号最小的一份，保证结果固定
             let slot = claims.entry(e.signer).or_default();
@@ -298,6 +304,8 @@ impl View {
             ipv4: ipv4(c.ipv4).filter(in_range),
             ipv4_conflict: false,
             ipv6: member_ipv6(&network, &device),
+            subnets: c.subnets.iter().filter(|s| s.valid() && routable(s)).copied().collect(),
+            active_subnets: Vec::new(),
             kind,
             admin: self.admins.contains(&device),
             expires: c.expires,
@@ -324,6 +332,28 @@ impl View {
             }
         }
         self.used_ipv4.extend(taken);
+    }
+
+    /// 签发较早者的网段生效，与网络本身的地址范围重叠的一律不生效。
+    fn resolve_subnets(&mut self) {
+        let own = self.genesis.as_ref().map(|g| Subnet { ip: g.ipv4, prefix: g.prefix });
+        let mut order: Vec<_> = self.members.values().map(|m| (m.assigned_at, m.device)).collect();
+        order.sort();
+        let mut taken: Vec<Subnet> = own.into_iter().collect();
+        for (_, device) in order {
+            let m = self.members.get_mut(&device).expect("来自同一集合");
+            for s in m.subnets.clone() {
+                if !taken.iter().any(|t| t.overlaps(&s)) {
+                    taken.push(s);
+                    m.active_subnets.push(s);
+                }
+            }
+        }
+    }
+
+    /// 地址所属的已发布网段及发布者。
+    pub fn subnet_owner(&self, ip: Ipv4Addr) -> Option<&Member> {
+        self.members.values().find(|m| m.active_subnets.iter().any(|s| s.contains(ip)))
     }
 
     fn collect_shared(&mut self, set: &RecordSet, now: u64) {
@@ -463,6 +493,7 @@ impl View {
                 .map(|i| i.as_bytes().to_vec())
                 .or(old.map(|m| m.invite.clone()))
                 .unwrap_or_default(),
+            subnets: old.map(|m| m.subnets.clone()).unwrap_or_default(),
         }
     }
 
@@ -646,6 +677,12 @@ fn admin_grant(set: &RecordSet, admin: &PublicKey) -> Option<SignedRecord> {
     set.iter()
         .find(|(_, e)| matches!(&e.kind, Kind::AdminGrant(g) if g.device == admin.as_bytes()))
         .map(|(_, e)| e.raw.clone())
+}
+
+/// 可以发布的网段：排除本机、组播、保留和全网广播地址。
+fn routable(s: &Subnet) -> bool {
+    let reserved = ["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3"];
+    s.prefix >= 8 && !reserved.iter().filter_map(|r| r.parse::<Subnet>().ok()).any(|r| r.overlaps(s))
 }
 
 fn in_network(g: &Genesis, ip: Ipv4Addr) -> bool {

@@ -1,5 +1,6 @@
 //! 节点：组合传输、打洞、协助、成员管理等模块，维持与同网络设备的连接。
 
+pub mod acl;
 mod announce;
 mod coordinate;
 mod environment;
@@ -28,7 +29,7 @@ use noq::Connection;
 use ofl_assist::Assist;
 use ofl_discovery::Directory;
 use ofl_identity::{
-    NodeRef, PublicKey, SecretKey, SignedRecord, random,
+    NodeRef, PublicKey, SecretKey, SignedRecord, View, random,
     record::{Policy, RelayMode},
     state::ipv6_prefix,
 };
@@ -176,6 +177,7 @@ pub(crate) struct Inner {
     collision: Arc<Semaphore>,
     /// 因其他碰撞正在进行而被跳过的设备，名额空出后重试。
     postponed: Mutex<HashSet<PublicKey>>,
+    firewall: acl::Firewall,
     local_password: String,
     packets: mpsc::Sender<Incoming>,
     tasks: Mutex<JoinSet<()>>,
@@ -290,10 +292,20 @@ impl Inner {
     }
 
     /// 源地址必须属于对方，目标地址必须是本机，防止伪造和网络间串扰（设计文档 7.2）。
+    /// 已批准的网段视同发布者的地址。最后按访问规则检查（设计文档 8.4）。
     fn accepts(&self, network: &PublicKey, from: &PublicKey, packet: &[u8]) -> bool {
-        let Some((src, dst)) = ofl_net::addresses(packet) else { return false };
-        let Some(routes) = self.networks.with(network, |n| n.routes.clone()) else { return false };
-        routes.get(&src) == Some(from) && routes.get(&dst) == Some(&self.networks.me())
+        let Some(p) = acl::Packet::parse(packet) else { return false };
+        let Some((view, routes)) = self.networks.with(network, |n| (n.view.clone(), n.routes.clone())) else {
+            return false;
+        };
+        let me = self.networks.me();
+        let routing = self.settings.borrow().subnet_routing;
+        let src_ok = owner(&view, &routes, p.src) == Some(*from);
+        let dst_ok = match routes.get(&p.dst) {
+            Some(d) => *d == me,
+            None => routing && owner(&view, &routes, p.dst) == Some(me),
+        };
+        src_ok && dst_ok && self.firewall.inbound(network, &view, from, &me, &p)
     }
 
     /// 是否为某个虚拟网络中的地址。
@@ -426,6 +438,7 @@ impl Node {
             env: watch::Sender::new(0),
             collision: Arc::new(Semaphore::new(1)),
             postponed: Mutex::default(),
+            firewall: acl::Firewall::default(),
             local_password,
             packets,
             tasks: Mutex::default(),
@@ -471,6 +484,11 @@ impl Node {
 
     pub fn settings(&self) -> Settings {
         self.inner.settings.borrow().clone()
+    }
+
+    /// 设置变化时得到通知。
+    pub fn watch_settings(&self) -> watch::Receiver<Settings> {
+        self.inner.settings.subscribe()
     }
 
     pub fn assist_stats(&self) -> ofl_assist::Stats {
@@ -524,12 +542,18 @@ impl Node {
         (list.len(), list.iter().filter(|n| n.2).count())
     }
 
-    /// 按目标地址把 IP 包发给对应的设备。未连接时返回错误，包被丢弃。
+    /// 按目标地址把 IP 包发给对应的设备，包括发布了该网段的设备。未连接时返回错误，包被丢弃。
     pub fn send(&self, network: &PublicKey, packet: &[u8]) -> anyhow::Result<()> {
         let (_, to) = ofl_net::addresses(packet).context("不是 IP 包")?;
-        let routes = self.inner.networks.with(network, |n| n.routes.clone()).context("未知网络")?;
-        let device = routes.get(&to).ok_or_else(|| anyhow!("没有设备使用 {to}"))?;
-        let peer = self.inner.existing_peer(device).and_then(|p| p.live_link());
+        let (view, routes) =
+            self.inner.networks.with(network, |n| (n.view.clone(), n.routes.clone())).context("未知网络")?;
+        let device = owner(&view, &routes, to).ok_or_else(|| anyhow!("没有设备使用 {to}"))?;
+        if view.policy.default_deny
+            && let Some(p) = acl::Packet::parse(packet)
+        {
+            self.inner.firewall.outbound(network, &p);
+        }
+        let peer = self.inner.existing_peer(&device).and_then(|p| p.live_link());
         peer.ok_or_else(|| anyhow!("未连接"))?.send_packet(network, packet)
     }
 
@@ -653,11 +677,9 @@ impl Node {
         &self,
         network: &PublicKey,
         device: &PublicKey,
-        name: Option<String>,
-        owner: Option<String>,
-        ipv4: Option<Ipv4Addr>,
+        change: network::MemberChange,
     ) -> anyhow::Result<()> {
-        let issued = self.inner.networks.update_member(network, device, name, owner, ipv4)?;
+        let issued = self.inner.networks.update_member(network, device, change)?;
         self.finish(network, issued);
         Ok(())
     }
@@ -870,5 +892,14 @@ async fn persist(inner: Arc<Inner>) {
             inner.save_cache();
             last_cache = Instant::now();
         }
+    }
+}
+
+/// 使用该地址的设备：虚拟地址的所有者，或发布了所在网段的设备。
+fn owner(view: &View, routes: &HashMap<IpAddr, PublicKey>, ip: IpAddr) -> Option<PublicKey> {
+    match (routes.get(&ip), ip) {
+        (Some(d), _) => Some(*d),
+        (None, IpAddr::V4(v4)) => view.subnet_owner(v4).map(|m| m.device),
+        (None, IpAddr::V6(_)) => None,
     }
 }

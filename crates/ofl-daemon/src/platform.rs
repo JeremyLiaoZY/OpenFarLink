@@ -124,3 +124,176 @@ pub async fn firewall_allow(_name: &str, _ip: Ipv4Addr, _prefix: u8) {}
 
 #[cfg(not(windows))]
 pub async fn firewall_remove(_name: &str) {}
+
+/// 让系统把 `domain` 下的查询交给 `server`（设计文档 8.3）。返回是否成功。
+///
+/// `domain` 由 [`ofl_net::dns::label`] 生成，只含字母、数字、连字符和点。
+#[cfg(windows)]
+pub async fn dns_configure(nic: &str, domain: &str, server: std::net::IpAddr) -> bool {
+    let comment = format!("OpenFarLink {nic}");
+    let script = format!(
+        "Get-DnsClientNrptRule | Where-Object Comment -eq '{comment}' | Remove-DnsClientNrptRule -Force; \
+         Add-DnsClientNrptRule -Namespace '.{domain}','{domain}' -NameServers '{server}' -Comment '{comment}'; \
+         Clear-DnsClientCache"
+    );
+    powershell(&script).await
+}
+
+/// 删除本程序添加的全部解析规则，`nic` 为 `None` 时用于启动和卸载时清理。
+#[cfg(windows)]
+pub async fn dns_remove(nic: Option<&str>) {
+    let filter = match nic {
+        Some(nic) => format!("Comment -eq 'OpenFarLink {nic}'"),
+        None => "{ $_.Comment -like 'OpenFarLink *' }".into(),
+    };
+    powershell(&format!("Get-DnsClientNrptRule | Where-Object {filter} | Remove-DnsClientNrptRule -Force"))
+        .await;
+}
+
+#[cfg(windows)]
+async fn powershell(script: &str) -> bool {
+    let tool = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    match tokio::process::Command::new(tool).args(args).output().await {
+        Ok(o) if o.status.success() && o.stderr.is_empty() => true,
+        Ok(o) => {
+            tracing::debug!("PowerShell 出错：{}", String::from_utf8_lossy(&o.stderr).trim());
+            false
+        }
+        Err(e) => {
+            tracing::debug!("无法运行 PowerShell：{e}");
+            false
+        }
+    }
+}
+
+/// Linux 通过 systemd-resolved 按网卡设置，网卡删除后自动失效。
+#[cfg(not(windows))]
+pub async fn dns_configure(nic: &str, domain: &str, server: std::net::IpAddr) -> bool {
+    let run = |args: Vec<String>| async move {
+        tokio::process::Command::new("resolvectl").args(args).output().await.is_ok_and(|o| o.status.success())
+    };
+    run(vec!["dns".into(), nic.into(), server.to_string()]).await
+        && run(vec!["domain".into(), nic.into(), format!("~{domain}")]).await
+}
+
+#[cfg(not(windows))]
+pub async fn dns_remove(_nic: Option<&str>) {}
+
+/// 添加经虚拟网卡到达 `subnet` 的路由。返回是否成功。
+#[cfg(windows)]
+pub async fn route_add(nic: &str, subnet: ofl_identity::Subnet) -> bool {
+    let args =
+        ["interface", "ipv4", "add", "route", &format!("prefix={subnet}"), &format!("interface={nic}")];
+    let ok = tokio::process::Command::new(system_tool("netsh.exe"))
+        .args(args)
+        .args(["store=active"])
+        .output()
+        .await;
+    // 已存在时也视为成功
+    ok.is_ok_and(|o| o.status.success() || String::from_utf8_lossy(&o.stdout).contains("exists"))
+}
+
+#[cfg(windows)]
+pub async fn route_remove(nic: &str, subnet: ofl_identity::Subnet) {
+    let args =
+        ["interface", "ipv4", "delete", "route", &format!("prefix={subnet}"), &format!("interface={nic}")];
+    let _ = tokio::process::Command::new(system_tool("netsh.exe")).args(args).output().await;
+}
+
+/// 本机作为网段发布者时的转发和源地址转换。空列表表示撤销。
+#[cfg(windows)]
+pub async fn router(rules: &[crate::routes::Nat]) -> Result<(), String> {
+    if rules.is_empty() {
+        Ok(())
+    } else {
+        Err("Windows 暂不支持发布网段，请在 Linux 设备上发布".into())
+    }
+}
+
+#[cfg(not(windows))]
+async fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("无法运行 {program}：{e}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let _ = stdin.write_all(text.as_bytes()).await;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(format!("{program} 出错：{}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn route_add(nic: &str, subnet: ofl_identity::Subnet) -> bool {
+    command("ip", &["route", "replace", &subnet.to_string(), "dev", nic], None).await.is_ok()
+}
+
+#[cfg(not(windows))]
+pub async fn route_remove(nic: &str, subnet: ofl_identity::Subnet) {
+    let _ = command("ip", &["route", "del", &subnet.to_string(), "dev", nic], None).await;
+}
+
+/// 优先使用 nftables，规则放在独立的表中，撤销时整表删除；没有 nft 时使用 iptables 的独立链。
+#[cfg(not(windows))]
+pub async fn router(rules: &[crate::routes::Nat]) -> Result<(), String> {
+    let nft = command("nft", &["list", "tables"], None).await.is_ok();
+    if nft {
+        let _ = command("nft", &["delete", "table", "ip", "openfarlink"], None).await;
+    } else {
+        let _ = command("iptables", &["-t", "nat", "-F", "OPENFARLINK"], None).await;
+        let _ = command("iptables", &["-F", "OPENFARLINK"], None).await;
+    }
+    if rules.is_empty() {
+        return Ok(());
+    }
+    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| format!("无法开启 IP 转发：{e}"))?;
+    if nft {
+        let mut nat = String::new();
+        let mut forward = String::new();
+        for r in rules {
+            nat += &format!("    ip saddr {} ip daddr {} masquerade\n", r.from, r.to);
+            forward += &format!("    ip saddr {} ip daddr {} accept\n", r.from, r.to);
+            forward +=
+                &format!("    ip saddr {} ip daddr {} ct state established,related accept\n", r.to, r.from);
+        }
+        let script = format!(
+            "table ip openfarlink {{\n  chain post {{\n    type nat hook postrouting priority srcnat; policy accept;\n\
+             {nat}  }}\n  chain forward {{\n    type filter hook forward priority filter; policy accept;\n\
+             {forward}  }}\n}}\n"
+        );
+        return command("nft", &["-f", "-"], Some(&script)).await;
+    }
+    for (table, hook) in [("nat", "POSTROUTING"), ("filter", "FORWARD")] {
+        let _ = command("iptables", &["-t", table, "-N", "OPENFARLINK"], None).await;
+        if command("iptables", &["-t", table, "-C", hook, "-j", "OPENFARLINK"], None).await.is_err() {
+            command("iptables", &["-t", table, "-I", hook, "-j", "OPENFARLINK"], None).await?;
+        }
+    }
+    for r in rules {
+        let (from, to) = (r.from.to_string(), r.to.to_string());
+        let nat = ["-t", "nat", "-A", "OPENFARLINK", "-s", &from, "-d", &to, "-j", "MASQUERADE"];
+        command("iptables", &nat, None).await?;
+        command("iptables", &["-A", "OPENFARLINK", "-s", &from, "-d", &to, "-j", "ACCEPT"], None).await?;
+        let back = [
+            "-A",
+            "OPENFARLINK",
+            "-s",
+            &to,
+            "-d",
+            &from,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ];
+        command("iptables", &back, None).await?;
+    }
+    Ok(())
+}

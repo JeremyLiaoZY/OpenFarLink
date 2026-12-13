@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+idna.workspace = true
 tun-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
