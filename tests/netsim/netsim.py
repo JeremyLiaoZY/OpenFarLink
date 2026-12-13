@@ -797,7 +797,26 @@ def public_nodes(bins):
         lab.join("a", "c")
         print(f"  种子停止后，新设备直连用时 {lab.wait('a', 'c', '直连', 60):.1f} 秒")
         lab.expect_ping("a", "c")
-        assert not any(n["relay"] for n in lab.status("a")["nodes"]), "公共节点不应转发"
+        # 公共节点默认也为陌生人转发
+        nodes = [n for n in lab.status("a")["nodes"] if n["connected"] and not n["member"]]
+        assert nodes and all(n["relay"] for n in nodes), "公共节点应愿意转发"
+
+
+def stranger_relay(bins):
+    """只靠陌生人的公共节点：双方都无法打洞时，由公共节点转发。"""
+    public = {"p0": Host("203.0.113.10")}
+    quick = ["--publish-after", "0"]
+    with Lab(bins, public=public, a=home(1, "varying"), b=home(2, "varying"), args={"p0": quick}) as lab:
+        seed = lab.node("p0", password="")
+        for n in "ab":
+            lab.ofl(n, "set", "seeds", seed)
+        lab.until("节点愿意转发", 60, lambda: all(
+            any(x["relay"] for x in lab.status(n)["nodes"]) for n in "ab"))
+        lab.create("a")
+        lab.join("a", "b")
+        print(f"  转发用时 {lab.wait('a', 'b', '经节点', 30):.1f} 秒")
+        lab.expect_ping("a", "b")
+        assert lab.status("p0")["assist"]["stranger_relays"] == 1, "应计入为陌生人转发"
 
 
 def switch_network(bins):
@@ -971,7 +990,8 @@ def idle_mapping(bins):
 
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
-    coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, switch_network, sleeping,
+    coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay,
+    switch_network, sleeping,
     small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
 
 

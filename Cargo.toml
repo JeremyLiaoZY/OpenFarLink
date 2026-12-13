@@ -15,6 +15,7 @@ publish = false
 [workspace.dependencies]
 ofl-api = { path = "crates/ofl-api" }
 ofl-assist = { path = "crates/ofl-assist" }
+ofl-dht = { path = "crates/ofl-dht" }
 ofl-discovery = { path = "crates/ofl-discovery" }
 ofl-identity = { path = "crates/ofl-identity" }
 ofl-nat = { path = "crates/ofl-nat" }
@@ -68,3 +69,7 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 todo = "warn"
+
+# DHT 的模拟测试运行数百个节点，未优化时过慢
+[profile.dev.package.ofl-dht]
+opt-level = 3

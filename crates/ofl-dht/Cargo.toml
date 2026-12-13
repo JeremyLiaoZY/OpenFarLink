@@ -1,0 +1,15 @@
+[package]
+name = "ofl-dht"
+description = "OpenFarLink 自建 DHT 的核心逻辑，不读写网络和时钟"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fastrand.workspace = true
