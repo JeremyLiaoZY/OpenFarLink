@@ -142,14 +142,14 @@ impl Directory {
             return false;
         }
         if self.entries.len() >= MAX_ENTRIES {
-            // 优先保留已确认的节点
-            let Some(old) = self
+            // 优先替换未确认的节点，其次替换节点最多的网段中的一个，使名单逐渐分散（设计文档 6.2）
+            let unverified = self
                 .entries
                 .iter()
                 .filter(|(_, e)| e.source.is_some() && !e.verified)
                 .min_by_key(|(_, e)| e.issued)
-                .map(|(id, _)| *id)
-            else {
+                .map(|(id, _)| *id);
+            let Some(old) = unverified.or_else(|| self.crowded(g)) else {
                 return false;
             };
             self.entries.remove(&old);
@@ -157,6 +157,27 @@ impl Directory {
         let (issued, raw, source) = (info.issued, raw.to_vec(), Some(source));
         self.entries.insert(id, Entry { addrs, issued, raw, source, verified: false, failures: 0 });
         true
+    }
+
+    /// 名单已满时可以让位的节点：所在网段的节点数比新节点所在网段至少多两个，从中随机选一个。
+    /// 用户指定或程序预置的节点不会让位。
+    fn crowded(&self, new: [u8; 4]) -> Option<PublicKey> {
+        let mut counts: HashMap<[u8; 4], usize> = HashMap::new();
+        for e in self.entries.values().filter(|e| e.source.is_some()) {
+            *counts.entry(group(e.addrs[0].ip())).or_default() += 1;
+        }
+        let mine = counts.get(&new).copied().unwrap_or(0);
+        let (&big, &n) = counts.iter().max_by_key(|(_, n)| **n)?;
+        if n < mine + 2 {
+            return None;
+        }
+        let candidates: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.source.is_some() && group(e.addrs[0].ip()) == big)
+            .map(|(id, _)| *id)
+            .collect();
+        fastrand::choice(candidates)
     }
 
     /// 邀请或同网络成员提到的公共节点。没有节点自己的签名，因此不会推荐给他人。
@@ -320,6 +341,39 @@ mod tests {
         let chosen = d.choose(3, &HashSet::new(), &HashSet::new(), |_| 0);
         assert_eq!(chosen.len(), 3);
         assert!(chosen.iter().all(|c| honest.iter().any(|h| c.key() == Some(h.0))));
+    }
+
+    /// 名单已满时，新网段的节点替换节点最多的网段中的节点，名单逐渐分散。
+    #[test]
+    fn full_directory_spreads_out() {
+        let mut d = Directory::default();
+        // 来自多个来源、已确认的节点，集中在少数网段
+        let sources: Vec<_> =
+            (0..MAX_ENTRIES / MAX_PER_SOURCE + 1).map(|_| SecretKey::generate().public()).collect();
+        let mut n = 0;
+        'fill: for g in 0..=255u8 {
+            for i in 0..MAX_PER_GROUP as u8 {
+                if d.list().len() >= MAX_ENTRIES {
+                    break 'fill;
+                }
+                let (id, raw) = info([10 + g % 8, g, i, 1], NOW);
+                assert!(d.offer(&raw, sources[n / MAX_PER_SOURCE], NOW));
+                d.confirm(&id);
+                n += 1;
+            }
+        }
+        assert_eq!(d.list().len(), MAX_ENTRIES);
+        let groups =
+            |d: &Directory| d.list().iter().map(|(_, a, _)| group(a[0].ip())).collect::<HashSet<_>>().len();
+        let before = groups(&d);
+        let fresh = SecretKey::generate().public();
+        for i in 0..20u8 {
+            let (id, raw) = info([200, i, 0, 1], NOW);
+            assert!(d.offer(&raw, fresh, NOW), "新网段应能进入");
+            d.confirm(&id);
+        }
+        assert_eq!(d.list().len(), MAX_ENTRIES);
+        assert_eq!(groups(&d), before + 20);
     }
 
     #[test]
