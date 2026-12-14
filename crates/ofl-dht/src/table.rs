@@ -78,6 +78,10 @@ impl Table {
         all.into_iter().take(n).map(|e| e.contact).collect()
     }
 
+    pub fn contains(&self, id: &Key) -> bool {
+        bucket(&self.me, id).is_some_and(|i| self.buckets[i].iter().any(|e| e.contact.id == *id))
+    }
+
     pub fn len(&self) -> usize {
         self.buckets.iter().map(Vec::len).sum()
     }

@@ -102,26 +102,29 @@ impl Dht {
         }
     }
 
-    /// 处理他人的请求。对方发来请求说明它在线，加入路由表。
+    /// 处理其他参与者的请求。对方发来请求说明它在线，加入路由表。
     pub fn handle(&mut self, from: Contact, req: Request, now: u64) -> Response {
         if from.id != self.me.id {
             self.table.insert(from, now);
         }
+        self.answer(Some(&from.id), from.addr.ip(), req, now)
+    }
+
+    /// 回答请求，不改变路由表。`asking` 为请求者的节点 ID，只查询的设备没有；`ip` 为请求来源。
+    pub fn answer(&mut self, asking: Option<&Key>, ip: IpAddr, req: Request, now: u64) -> Response {
         match req {
             Request::Ping => Response::Pong,
-            Request::FindNode(target) => Response::Nodes(self.closest_for(&target, &from)),
+            Request::FindNode(target) => Response::Nodes(self.closest_for(&target, asking)),
             Request::FindValue(key) => {
-                Response::Values { values: self.store.get(&key, now), nodes: self.closest_for(&key, &from) }
+                Response::Values { values: self.store.get(&key, now), nodes: self.closest_for(&key, asking) }
             }
-            Request::Store { key, value } => {
-                Response::Stored(self.store.put(key, value, from.addr.ip(), now))
-            }
+            Request::Store { key, value } => Response::Stored(self.store.put(key, value, ip, now)),
         }
     }
 
-    fn closest_for(&self, target: &Key, asking: &Contact) -> Vec<Contact> {
+    fn closest_for(&self, target: &Key, asking: Option<&Key>) -> Vec<Contact> {
         let mut out = self.table.closest(target, K + 1);
-        out.retain(|c| c.id != asking.id);
+        out.retain(|c| Some(&c.id) != asking);
         out.truncate(K);
         out
     }
@@ -142,6 +145,10 @@ impl Dht {
 
     pub fn expire(&mut self, now: u64) {
         self.store.expire(now);
+    }
+
+    pub fn knows(&self, id: &Key) -> bool {
+        self.table.contains(id)
     }
 }
 

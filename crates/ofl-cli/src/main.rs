@@ -706,6 +706,9 @@ fn print_status(s: &Status) {
         };
         println!("  为陌生人转发：{relay}");
     }
+    if let Some((nodes, records)) = a.dht {
+        println!("  参与 DHT：路由表 {nodes} 个节点，替他人保存 {records} 条记录");
+    }
     if a.trusted > 0 || a.relay_members {
         let relay = if a.relay_members { "已开启" } else { "未开启" };
         println!("  为自己人协调：{} 台，转发{relay}，{} 条转发中", a.trusted, a.relays);

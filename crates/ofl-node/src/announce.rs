@@ -19,7 +19,7 @@ const RETRY: Duration = Duration::from_secs(120);
 
 impl Inner {
     /// 是否愿意作为公共节点。
-    fn serving_strangers(&self) -> bool {
+    pub(crate) fn serving_strangers(&self) -> bool {
         let s = self.settings.borrow();
         s.assist_strangers && s.assist_notified && self.paused.lock().unwrap().is_none()
     }

@@ -318,6 +318,9 @@ pub struct Assist {
     pub relay_month_bytes: u64,
     /// 名单中的公共节点数量。
     pub known_nodes: usize,
+    /// 参与 DHT 时路由表中的节点数和替他人保存的记录数。
+    #[serde(default)]
+    pub dht: Option<(usize, usize)>,
 }
 
 /// 发送一条请求。

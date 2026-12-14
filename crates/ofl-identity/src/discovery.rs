@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+
 use crate::{PublicKey, hmac256, random};
 
 const DAY: u64 = 86_400;
@@ -40,9 +42,39 @@ impl DiscoveryKey {
 
     /// 登记时使用：包含相邻日期，容忍时钟误差和日期交替。
     pub fn node_tokens(&self, device: &PublicKey, now: u64) -> [[u8; 32]; 2] {
-        // 前半天与昨天相邻，后半天与明天相邻
-        let other = if now % DAY < DAY / 2 { now.saturating_sub(DAY) } else { now + DAY };
-        [self.node_token(device, now), self.node_token(device, other)]
+        [self.node_token(device, now), self.node_token(device, adjacent(now))]
+    }
+
+    /// 设备在 DHT 中发布驻留信息使用的键，每天更换，与节点上的标识互不关联。
+    pub fn dht_key(&self, device: &PublicKey, now: u64) -> [u8; 32] {
+        self.token(b"openfarlink/dht-key", device, now / DAY)
+    }
+
+    /// 发布时使用：包含相邻日期。
+    pub fn dht_keys(&self, device: &PublicKey, now: u64) -> [[u8; 32]; 2] {
+        [self.dht_key(device, now), self.dht_key(device, adjacent(now))]
+    }
+
+    fn value_key(&self) -> LessSafeKey {
+        let key = hmac256(&self.0, &[b"openfarlink/dht-value"]);
+        LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).expect("密钥长度固定"))
+    }
+
+    /// 加密并认证 DHT 中的值。值与键绑定，不能挪用到其他设备的键下。
+    pub fn seal_value(&self, key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+        let nonce = random::<NONCE_LEN>();
+        let mut out = plain.to_vec();
+        self.value_key()
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(key), &mut out)
+            .expect("长度不会超限");
+        [&nonce[..], &out].concat()
+    }
+
+    pub fn open_value(&self, key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+        let nonce = Nonce::try_assume_unique_for_key(sealed.get(..NONCE_LEN)?).ok()?;
+        let mut data = sealed[NONCE_LEN..].to_vec();
+        let plain = self.value_key().open_in_place(nonce, Aad::from(key), &mut data).ok()?;
+        Some(plain.to_vec())
     }
 
     /// 局域网广播使用，与节点上的标识互不关联。
@@ -57,9 +89,29 @@ impl DiscoveryKey {
     }
 }
 
+/// 前半天与昨天相邻，后半天与明天相邻。
+fn adjacent(now: u64) -> u64 {
+    if now % DAY < DAY / 2 { now.saturating_sub(DAY) } else { now + DAY }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dht_values_are_bound_to_key() {
+        let (key, dev) = (DiscoveryKey::generate(), crate::SecretKey::generate().public());
+        let [k, other] = key.dht_keys(&dev, DAY * 100 + 60);
+        assert_ne!(k, key.node_token(&dev, DAY * 100 + 60));
+        let sealed = key.seal_value(&k, b"homes");
+        assert_eq!(key.open_value(&k, &sealed).unwrap(), b"homes");
+        assert!(key.open_value(&other, &sealed).is_none(), "换了键");
+        assert!(DiscoveryKey::generate().open_value(&k, &sealed).is_none(), "其他网络");
+        let mut bad = sealed.clone();
+        bad[20] ^= 1;
+        assert!(key.open_value(&k, &bad).is_none());
+        assert!(key.open_value(&k, &sealed[..10]).is_none());
+    }
 
     #[test]
     fn tokens_overlap_across_days() {

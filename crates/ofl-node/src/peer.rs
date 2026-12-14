@@ -281,7 +281,8 @@ impl Peer {
         };
         let Some(sealed) = inner.seal(&self.id, &network, &ask) else { return };
         let sent = inner.send_introduction(&self.id, &network, session, &sealed, &inner.helpers());
-        let guests = self.guests(inner).await;
+        let mut guests = self.guests(inner, false).await;
+        guests.extend(self.guests(inner, true).await);
         let sent = sent + inner.send_introduction(&self.id, &network, session, &sealed, &guests);
         if self.live_link().is_none() {
             self.set_reason(Some(if sent == 0 { Reason::NoNode } else { Reason::PeerNotFound }));
@@ -400,9 +401,16 @@ impl Peer {
         let _ = tokio::time::timeout(Duration::from_secs(2), links.changed()).await;
     }
 
-    /// 临时连接对方可能驻留的节点（设计文档 6.3）。
-    async fn guests(&self, inner: &Arc<Inner>) -> Vec<Arc<Helper>> {
-        let nodes: Vec<_> = inner.nodes_of(&self.id).into_iter().take(MAX_GUESTS).collect();
+    /// 临时连接对方可能驻留的节点（设计文档 6.3）。`dht` 为真时改用 DHT 查到的节点。
+    async fn guests(&self, inner: &Arc<Inner>, dht: bool) -> Vec<Arc<Helper>> {
+        let nodes = match dht {
+            false => inner.nodes_of(&self.id),
+            true => inner.dht_homes(&self.id).await,
+        };
+        let me = inner.node_id();
+        let nodes =
+            nodes.into_iter().filter(|n| n.key().is_some_and(|id| id != me && inner.helper(&id).is_none()));
+        let nodes: Vec<_> = nodes.take(MAX_GUESTS).collect();
         let tasks: Vec<_> = nodes
             .into_iter()
             .map(|node| {
@@ -439,8 +447,12 @@ impl Peer {
         let sent = inner.send_introduction(&self.id, &network, session, &sealed, &inner.helpers());
         let mut answer = wait_answer(&mut replies, sent).await;
         let mut total = sent;
-        if answer.is_none() {
-            let guests = self.guests(inner).await;
+        // 先试对方可能驻留的节点，再查 DHT
+        for dht in [false, true] {
+            if answer.is_some() {
+                break;
+            }
+            let guests = self.guests(inner, dht).await;
             let sent = inner.send_introduction(&self.id, &network, session, &sealed, &guests);
             answer = wait_answer(&mut replies, sent).await;
             total += sent;

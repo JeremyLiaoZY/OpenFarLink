@@ -779,6 +779,7 @@ impl Server {
                 relay_strangers: settings.relay_strangers,
                 stranger_relays: stats.stranger_relays,
                 relay_month_bytes: stats.relay_month_bytes,
+                dht: node.dht_status().map(|d| (d.nodes, d.records)),
             },
             notices,
             forwards: self

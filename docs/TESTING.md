@@ -75,7 +75,7 @@ ofl set relay-members on
 ofl status
 ```
 
-公共节点默认使用端口 27272。在防火墙和云服务商的安全组中放行 **UDP 27272、UDP 27273 和 TCP 27272**。记下 `ofl status` 显示的节点 ID。
+公共节点默认使用端口 27272。在防火墙和云服务商的安全组中放行 **UDP 27272、UDP 27273 和 TCP 27272**。记下 `ofl status` 显示的节点 ID。确认可从公网访问后，节点自动参与 DHT，`ofl status` 中出现“参与 DHT”一行。
 
 也可以用容器运行，见 [docker/Dockerfile](../docker/Dockerfile) 开头的说明。
 

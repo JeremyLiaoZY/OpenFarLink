@@ -4,6 +4,7 @@ pub mod acl;
 mod announce;
 mod broadcast;
 mod coordinate;
+mod dht;
 mod environment;
 mod helper;
 mod homes;
@@ -35,7 +36,7 @@ use ofl_identity::{
     state::ipv6_prefix,
 };
 use ofl_proto::{
-    ALPN_NODE, ALPN_PEER,
+    ALPN_DHT, ALPN_NODE, ALPN_PEER,
     probe::{self, SessionId},
 };
 use ofl_transport::{ProbeIn, SockId, Transport, alpn, peer_key};
@@ -45,6 +46,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 
+pub use crate::dht::DhtStatus;
 use crate::{
     coordinate::Reply,
     helper::Helper,
@@ -65,6 +67,8 @@ pub use ofl_assist::Region;
 const MAX_UNVERIFIED: usize = 64;
 /// 同时服务的节点协议连接上限。
 const MAX_NODE_CONNS: usize = 1024;
+/// 同时处理的 DHT 连接。每条连接只用于少量请求，很快关闭。
+const MAX_DHT_CONNS: usize = 512;
 /// 转发失败后，隔多久再使用该转发者。
 const RELAY_RETRY: Duration = Duration::from_secs(60);
 const CACHE_INTERVAL: Duration = Duration::from_secs(60);
@@ -190,6 +194,7 @@ pub(crate) struct Inner {
     firewall: acl::Firewall,
     broadcasts: broadcast::Limiter,
     local_password: String,
+    dht: dht::State,
     packets: mpsc::Sender<Incoming>,
     tasks: Mutex<JoinSet<()>>,
 }
@@ -378,7 +383,8 @@ impl Drop for Node {
 impl Node {
     /// 启动节点。返回的接收端给出其他设备发来的 IP 包。
     pub async fn start(config: Config) -> anyhow::Result<(Self, mpsc::Receiver<Incoming>)> {
-        let accept: [(&[u8], &SecretKey); 2] = [(ALPN_PEER, &config.device), (ALPN_NODE, &config.node)];
+        let accept: [(&[u8], &SecretKey); 3] =
+            [(ALPN_PEER, &config.device), (ALPN_NODE, &config.node), (ALPN_DHT, &config.node)];
         let (transport, probes) = Transport::bind(&[config.listen], &accept)?;
         let mux = &transport.mux;
         let port = mux.socket_addr(0).context("读取监听端口失败")?.port();
@@ -467,6 +473,7 @@ impl Node {
             firewall: acl::Firewall::default(),
             broadcasts: broadcast::Limiter::default(),
             local_password,
+            dht: dht::State::new(),
             packets,
             tasks: Mutex::default(),
         });
@@ -488,6 +495,8 @@ impl Node {
         inner.spawn(announce::resolve_seeds(inner.clone()));
         inner.spawn(govern(inner.clone()));
         inner.spawn(publish_presence(inner.clone()));
+        inner.spawn(dht::participate(inner.clone()));
+        inner.spawn(dht::publish(inner.clone()));
         inner.spawn(persist(inner.clone()));
         Ok((Self { inner }, packets_rx))
     }
@@ -498,6 +507,16 @@ impl Node {
 
     pub fn node_id(&self) -> PublicKey {
         self.inner.node_id()
+    }
+
+    /// 参与 DHT 时的路由表大小和保存的记录数。
+    pub fn dht_status(&self) -> Option<DhtStatus> {
+        self.inner.dht_status()
+    }
+
+    /// 在 DHT 中查找某成员发布的驻留节点。
+    pub async fn dht_homes(&self, peer: &PublicKey) -> Vec<NodeRef> {
+        self.inner.dht_homes(peer).await
     }
 
     pub fn port(&self) -> u16 {
@@ -862,9 +881,10 @@ async fn accept_tcp(inner: Arc<Inner>, listener: tokio::net::TcpListener) {
 async fn accept_loop(inner: Arc<Inner>) {
     let unverified = Arc::new(Semaphore::new(MAX_UNVERIFIED));
     let nodes = Arc::new(Semaphore::new(MAX_NODE_CONNS));
+    let dhts = Arc::new(Semaphore::new(MAX_DHT_CONNS));
     while let Some(handshake) = inner.transport.accept().await {
         let Ok(permit) = unverified.clone().try_acquire_owned() else { continue };
-        let (me, nodes) = (inner.clone(), nodes.clone());
+        let (me, nodes, dhts) = (inner.clone(), nodes.clone(), dhts.clone());
         inner.spawn(async move {
             let result = async {
                 let conn = handshake.await?;
@@ -877,6 +897,14 @@ async fn accept_loop(inner: Arc<Inner>) {
                             return Ok(());
                         };
                         me.assist.clone().serve(conn).await
+                    }
+                    Some(ALPN_DHT) => {
+                        drop(permit);
+                        let Ok(_permit) = dhts.try_acquire() else {
+                            conn.close(1u32.into(), b"busy");
+                            return Ok(());
+                        };
+                        dht::serve(me, conn).await
                     }
                     _ => {
                         conn.close(3u32.into(), b"unsupported");

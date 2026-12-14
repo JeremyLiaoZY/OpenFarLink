@@ -53,6 +53,43 @@ async fn public_nodes_are_enough() {
     assert!(a.node.helper_status().iter().filter(|h| !h.member && h.connected).all(|h| h.relay));
 }
 
+/// 公共节点组成 DHT，成员能查到彼此发布的驻留节点。
+#[tokio::test(flavor = "multi_thread")]
+async fn dht_finds_homes() {
+    // 每个节点只知道先启动的节点，其余靠 DHT 自己找到
+    let mut volunteers: Vec<Device> = Vec::new();
+    let mut seeds = Vec::new();
+    for i in 0..5 {
+        let v = volunteer(&format!("v{i}"), seeds.iter().take(2).cloned().collect()).await;
+        seeds.insert(0, node_ref(&v));
+        volunteers.push(v);
+    }
+    // 都在 127.0.0.1，同一网段在每个桶中只占两个位置，路由表不会很满
+    for v in &volunteers[1..] {
+        until("参与 DHT", 30, || v.node.dht_status().is_some_and(|s| s.nodes >= 2)).await;
+    }
+    let (a, b) = (newcomer("a", seeds.clone()).await, newcomer("b", seeds).await);
+    assert_eq!(a.node.dht_status(), None, "不为陌生人服务的设备只查询");
+    let net = a.node.create_network("home", None).unwrap();
+    invite(&a, &net, &b).await;
+    let records = || volunteers.iter().filter_map(|v| v.node.dht_status()).map(|s| s.records).sum::<usize>();
+    // 两台设备各发布相邻两天的键，每个键保存在多个节点上
+    until("发布驻留信息", 30, || records() >= 8).await;
+    let homes: Vec<_> =
+        b.node.helper_status().into_iter().filter(|h| !h.member && h.connected).map(|h| h.id).collect();
+    // 之前的连接尝试可能已查询过，没有找到的结果会缓存一段时间
+    let mut found = Vec::new();
+    for _ in 0..40 {
+        found = a.node.dht_homes(&b.node.id()).await;
+        if !found.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(!found.is_empty(), "应查到 b 的驻留节点");
+    assert!(found.iter().all(|n| homes.contains(&n.key().unwrap())), "{found:?} 不在 {homes:?} 中");
+}
+
 /// 无法直连时经陌生人的节点转发；达到每月上限后停止。
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_relay() {

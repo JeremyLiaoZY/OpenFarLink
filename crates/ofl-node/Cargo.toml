@@ -18,6 +18,7 @@ fastrand.workspace = true
 if-addrs.workspace = true
 noq.workspace = true
 ofl-assist.workspace = true
+ofl-dht.workspace = true
 ofl-discovery.workspace = true
 ofl-identity.workspace = true
 ofl-net.workspace = true

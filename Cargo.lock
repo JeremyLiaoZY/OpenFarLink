@@ -2006,6 +2006,7 @@ dependencies = [
  "if-addrs",
  "noq",
  "ofl-assist",
+ "ofl-dht",
  "ofl-discovery",
  "ofl-identity",
  "ofl-nat",
