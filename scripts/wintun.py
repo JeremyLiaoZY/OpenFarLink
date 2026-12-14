@@ -21,6 +21,9 @@ SHA256 = {
 
 
 def main():
+    # 控制台可能不是 UTF-8 编码（如 GitHub Actions 的 Windows 环境为 cp1252）
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     target = pathlib.Path(sys.argv[1])
     arch = sys.argv[2] if len(sys.argv) > 2 else "amd64"
     meta = json.loads(subprocess.run(
