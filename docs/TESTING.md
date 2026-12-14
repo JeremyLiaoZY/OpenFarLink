@@ -31,6 +31,7 @@ sudo python3 tests/netsim/netsim.py target/release
 | `port_mapping` | 难以打洞时，通过路由器的端口映射直连 |
 | `local_network` | 没有任何节点且地址已变化，靠局域网发现重新连接 |
 | `public_nodes` | 不指定自己的节点，只靠公共节点组网 |
+| `callback_retry` | 第三方与请求者有过联系时回答不适合，节点改请其他设备 |
 | `reach_classes` | 按 NAT 的映射和过滤方式分出可达、可介绍和只能向外连接三类，第三方回连由普通设备完成 |
 | `switch_network` | 切换到另一个网络，TCP 连接不断开 |
 | `sleeping` | 休眠后醒来，自动恢复直连 |

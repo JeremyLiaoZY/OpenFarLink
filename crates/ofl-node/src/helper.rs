@@ -35,7 +35,7 @@ const OBSERVE_TIMEOUT: Duration = Duration::from_millis(400);
 const OBSERVE_TRIES: u64 = 4;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 包含第三方回连的等待时间。
-const CHECK_TIMEOUT: Duration = Duration::from_secs(40);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(50);
 /// 定期更新标识和观测到的地址。
 const REFRESH: Duration = Duration::from_secs(60);
 /// 每隔多少轮索取一次节点名单。已知节点较少时每轮都索取。
@@ -130,9 +130,10 @@ impl Helper {
         tokio::time::timeout(CHECK_TIMEOUT, rx).await.ok()?.ok()
     }
 
-    /// 告诉协助者替它回连的结果。
-    pub fn callback_done(&self, id: u64, reached: bool) {
-        self.request(request::Kind::CallBackDone(CallBackDone { id, reached }));
+    /// 告诉协助者替它回连的结果。`None` 表示本机不适合，没有回连。
+    pub fn callback_done(&self, id: u64, reached: Option<bool>) {
+        let done = CallBackDone { id, reached: reached == Some(true), declined: reached.is_none() };
+        self.request(request::Kind::CallBackDone(done));
     }
 
     /// 从 `sock` 查询对方看到的地址，`port` 为目标序号。

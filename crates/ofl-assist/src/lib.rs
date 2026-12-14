@@ -121,8 +121,10 @@ const TICKET_TTL: Duration = Duration::from_secs(30);
 const EVENT_QUEUE: usize = 256;
 /// 同时进行的可达性检查数量。
 const MAX_CHECKS: usize = 8;
-/// 等待第三方回连结果的时间。
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// 等待第三方回连结果的总时间。
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(25);
+/// 每次检查最多请几台设备回连。
+const CALLBACK_TRIES: usize = 3;
 /// 转发通道无数据这么久后关闭。
 const RELAY_IDLE: Duration = Duration::from_secs(300);
 
@@ -160,7 +162,8 @@ struct State {
     relay_traffic: Option<Bucket>,
     usage: Usage,
     /// 等待中的第三方回连：编号、回连者和结果。
-    callbacks: HashMap<u64, (ClientId, oneshot::Sender<bool>)>,
+    /// 结果为 `None` 表示对方不适合。
+    callbacks: HashMap<u64, (ClientId, oneshot::Sender<Option<bool>>)>,
 }
 
 /// 对外显示的运行情况，只有汇总数量。
@@ -492,7 +495,7 @@ impl Assist {
                 if s.callbacks.get(&m.id).is_some_and(|(c, _)| *c == id)
                     && let Some((_, tx)) = s.callbacks.remove(&m.id)
                 {
-                    let _ = tx.send(m.reached);
+                    let _ = tx.send((!m.declined).then_some(m.reached));
                 }
             }
             request::Kind::Introduce(m) => {
@@ -583,7 +586,8 @@ impl Assist {
         self.state.lock().unwrap().notify(id, event::Kind::Announced(announced));
     }
 
-    /// 随机选一台愿意回连、且 IP 与目标不同的设备，请它回连 `target`。
+    /// 随机选一台愿意回连、且 IP 与目标不同的设备，请它回连 `target`。对方回答不适合或没有回答时，
+    /// 改请下一台，最多 [`CALLBACK_TRIES`] 台。
     ///
     /// 请求者通常连着名单中的节点，回连若来自节点的 IP 会被它作废，因此优先选普通设备。
     async fn third_party(
@@ -592,8 +596,6 @@ impl Assist {
         target: SocketAddr,
         info: &[u8],
     ) -> (ThirdParty, String) {
-        let call = random::<8>();
-        let (tx, rx) = oneshot::channel();
         let nodes: HashSet<IpAddr> = self
             .directory
             .lock()
@@ -603,40 +605,45 @@ impl Assist {
             .flat_map(|(_, addrs, _)| addrs)
             .map(|a| a.ip().to_canonical())
             .collect();
-        let chosen = {
-            let mut s = self.state.lock().unwrap();
+        let candidates = {
+            let s = self.state.lock().unwrap();
             let ip = target.ip().to_canonical();
-            let mut candidates: Vec<(ClientId, IpAddr)> = s
+            let mut list: Vec<(ClientId, IpAddr)> = s
                 .clients
                 .iter()
                 .filter(|(c, client)| **c != requester && client.callback)
                 .filter_map(|(c, client)| Some((*c, client.ip?.to_canonical())))
                 .filter(|(_, other)| *other != ip)
                 .collect();
-            if candidates.iter().any(|(_, other)| !nodes.contains(other)) {
-                candidates.retain(|(_, other)| !nodes.contains(other));
-            }
-            candidates.sort_unstable_by_key(|(c, _)| *c);
-            let pick = (!candidates.is_empty())
-                .then(|| candidates[(u64::from_be_bytes(random()) % candidates.len() as u64) as usize]);
-            pick.filter(|(c, _)| {
-                let id = u64::from_be_bytes(call);
-                s.callbacks.insert(id, (*c, tx));
-                let request = CallBack { id, info: info.to_vec(), target: target.to_string() };
-                let sent = s.notify(*c, event::Kind::CallBack(request));
-                if !sent {
-                    s.callbacks.remove(&id);
-                }
-                sent
-            })
+            // 编号随机生成，按编号排序即为随机顺序；普通设备排在节点之前
+            list.sort_unstable_by_key(|(c, other)| (nodes.contains(other), *c));
+            list
         };
-        let Some((_, ip)) = chosen else { return (ThirdParty::None, String::new()) };
-        let result = tokio::time::timeout(CALLBACK_TIMEOUT, rx).await;
-        self.state.lock().unwrap().callbacks.remove(&u64::from_be_bytes(call));
-        match result {
-            Ok(Ok(true)) => (ThirdParty::Reached, ip.to_string()),
-            Ok(Ok(false)) => (ThirdParty::Failed, String::new()),
-            _ => (ThirdParty::None, String::new()),
+        let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
+        let mut failed = false;
+        for (c, ip) in candidates.into_iter().take(CALLBACK_TRIES) {
+            let id = u64::from_be_bytes(random());
+            let (tx, rx) = oneshot::channel();
+            let sent = {
+                let mut s = self.state.lock().unwrap();
+                s.callbacks.insert(id, (c, tx));
+                let request = CallBack { id, info: info.to_vec(), target: target.to_string() };
+                s.notify(c, event::Kind::CallBack(request))
+            };
+            let result = if sent { tokio::time::timeout_at(deadline, rx).await.ok() } else { None };
+            self.state.lock().unwrap().callbacks.remove(&id);
+            match result {
+                Some(Ok(Some(true))) => return (ThirdParty::Reached, ip.to_string()),
+                // 一台设备连不上，可能是它自己的网络有问题，再请一台
+                Some(Ok(Some(false))) => failed = true,
+                Some(Ok(None)) => {}
+                _ if tokio::time::Instant::now() >= deadline => break,
+                _ => {}
+            }
+        }
+        match failed {
+            true => (ThirdParty::Failed, String::new()),
+            false => (ThirdParty::None, String::new()),
         }
     }
 

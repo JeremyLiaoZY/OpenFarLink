@@ -90,6 +90,9 @@ pub struct RunArgs {
     /// 不使用程序预置的种子节点，用于测试
     #[arg(long, hide = true)]
     no_builtin_seeds: bool,
+    /// 不因电池和流量计费暂停为陌生人服务，用于测试，避免结果受运行测试的电脑影响
+    #[arg(long, hide = true)]
+    ignore_power: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -132,7 +135,7 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     let watching = async {
         loop {
             // 明确以公共节点方式运行时，不受电源和计费影响
-            if !args.public_only {
+            if !args.public_only && !args.ignore_power {
                 node.pause_public_assist(platform::should_pause().await);
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;

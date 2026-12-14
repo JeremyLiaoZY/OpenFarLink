@@ -305,7 +305,7 @@ class Lab:
         args += ["--public-only", "--port", "7000"] if name in self.public else []
         args += self.args.get(name, [])
         # 测试地址属于保留网段，需要显式允许；也不连接真实的种子节点
-        args += ["--allow-private", "--no-builtin-seeds"]
+        args += ["--allow-private", "--no-builtin-seeds", "--ignore-power"]
         log = open(self.path(name + ".log"), "a")
         env = os.environ | {"NO_COLOR": "1"}
         os.makedirs(self.path(name), exist_ok=True)
@@ -854,6 +854,31 @@ def reach_classes(bins):
         assert lab.status("b")["assist"]["reachable"] is False, "只按地址过滤的设备不应作为公共节点"
 
 
+def callback_retry(bins):
+    """第三方与请求者有过联系时回答不适合，节点改请其他设备，请求者仍能确认可达。"""
+    public = {"p0": Host("203.0.113.10")}
+    devices = {"a": home(1, filtering="none"), "b": home(2), "c": home(3)}
+    helping = {n: {"assist_strangers": True, "assist_notified": True} for n in devices}
+    with Lab(bins, public=public, settings=helping, args={"p0": ["--publish-after", "0"]}, **devices) as lab:
+        seed = lab.node("p0", password="")
+        # 先只有 b 能当第三方，a 由 b 回连确认可达
+        for n in "ab":
+            lab.ofl(n, "set", "seeds", seed)
+        lab.until("a 确认可达", 60, lambda: lab.status("a")["assist"]["class"] == "open")
+        # b 与 a 组网并直连后，已不适合替 a 回连
+        lab.create("a")
+        lab.join("a", "b")
+        lab.wait("a", "b", "直连", 20)
+        lab.ofl("c", "set", "seeds", seed)
+        lab.until("c 连上节点", 30, lambda: any(x["connected"] for x in lab.status("c")["nodes"]))
+        # 候选只有 b 和 c。b 先被选中时应回答不适合，由 c 回连
+        checks = lab.log("a").count("本机可达性")
+        lab.ofl("a", "set", "relay-members", "off")
+        lab.until("a 重新检查", 60, lambda: lab.log("a").count("本机可达性") > checks)
+        assert lab.status("a")["assist"]["class"] == "open", "重查后应仍能确认可达"
+        print("  b 先被选中并回答了不适合" if "不适合替他人回连" in lab.log("b") else "  c 先被选中")
+
+
 def switch_network(bins):
     """从 Wi-Fi 换到有线：本机地址和公网地址都变化，TCP 连接不断开。"""
     for victim in "ab":
@@ -1035,6 +1060,7 @@ def idle_mapping(bins):
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay, reach_classes,
+    callback_retry,
     switch_network, sleeping,
     small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use ofl_discovery::NodeInfo;
-use ofl_identity::NodeRef;
+use ofl_identity::{NodeRef, PublicKey};
 use ofl_nat::{NatBehavior, is_public};
 use ofl_proto::message::{CallBack, ThirdParty};
 
@@ -190,21 +190,34 @@ impl Inner {
         }
     }
 
-    /// 协助者请本机回连另一台设备。只在愿意协助陌生人时进行，并限制次数，
-    /// 不回答时协助者按没有结果处理（设计文档 6.12）。
+    /// 协助者请本机回连另一台设备（设计文档 6.12）。只在愿意协助陌生人时进行，并限制次数。
+    /// 本机与请求者有过联系时，回连成功也会被请求者作废，因此直接回答不适合，由协助者另请他人。
     pub(crate) fn on_callback(self: &Arc<Self>, helper: Arc<Helper>, m: CallBack) {
-        if !self.serving_strangers() {
+        let target = ofl_assist::callback_target(&m, self.config.allow_private);
+        let Some((node, target)) = target.filter(|t| self.callback_suitable(t.0, t.1)) else {
+            tracing::info!("不适合替他人回连，已告知协助者");
+            helper.callback_done(m.id, None);
             return;
-        }
-        let Some((node, target)) = ofl_assist::callback_target(&m, self.config.allow_private) else { return };
-        if node == self.node_id() || !self.take_callback() {
-            return;
-        }
+        };
         let inner = self.clone();
         self.spawn(async move {
             let reached = ofl_assist::call_back(&inner.transport, target, node).await;
-            helper.callback_done(m.id, reached);
+            helper.callback_done(m.id, Some(reached));
         });
+    }
+
+    /// 本机能否替他人回连 `target`。通过时占用一次名额。
+    fn callback_suitable(&self, node: PublicKey, target: SocketAddr) -> bool {
+        if !self.serving_strangers() || node == self.node_id() {
+            return false;
+        }
+        // 连着对方，或给对方的 IP 发过包，对方的 NAT 都可能已放行本机
+        let connected = self.helpers().iter().any(|h| h.node.as_ref().and_then(NodeRef::key) == Some(node));
+        let later = Instant::now() + Duration::from_secs(1);
+        if connected || self.transport.mux.contacted(target.ip(), later) {
+            return false;
+        }
+        self.take_callback()
     }
 
     fn take_callback(&self) -> bool {
@@ -245,9 +258,8 @@ pub async fn run(inner: Arc<Inner>) {
             if ipv6.is_some() {
                 reach.ipv6 = ipv6;
             }
-            if *reach != old {
-                tracing::info!("本机可达性：IPv4 {}，IPv6 {:?}", reach.class.code(), reach.ipv6);
-            }
+            let changed = if *reach != old { "" } else { "（未变）" };
+            tracing::info!("本机可达性：IPv4 {}，IPv6 {:?}{changed}", reach.class.code(), reach.ipv6);
         }
         let result = class.map(Class::reachable);
         if result.is_some() {

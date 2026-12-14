@@ -261,6 +261,10 @@ pub struct CallBackDone {
     pub id: u64,
     #[prost(bool, tag = "2")]
     pub reached: bool,
+    /// 没有回连：本机不适合，例如已与请求者有联系、不再协助陌生人或已达次数上限。
+    /// 协助者据此改请其他设备。
+    #[prost(bool, tag = "3")]
+    pub declined: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
