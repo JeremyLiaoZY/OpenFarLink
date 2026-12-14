@@ -70,6 +70,9 @@ async fn dht_finds_homes() {
     }
     let (a, b) = (newcomer("a", seeds.clone()).await, newcomer("b", seeds).await);
     assert_eq!(a.node.dht_status(), None, "不为陌生人服务的设备只查询");
+    // 邀请链接要带上已连接的节点，刚启动时可能还没连上（macOS 上连接较慢，总是如此）
+    let connected = |d: &Device| d.node.helper_status().iter().any(|h| !h.member && h.connected);
+    until("连接公共节点", 15, || connected(&a) && connected(&b)).await;
     let net = a.node.create_network("home", None).unwrap();
     invite(&a, &net, &b).await;
     let records = || volunteers.iter().filter_map(|v| v.node.dht_status()).map(|s| s.records).sum::<usize>();

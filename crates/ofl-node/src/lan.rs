@@ -48,6 +48,9 @@ pub(crate) fn open(interfaces: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // 允许同一台机器上运行多个节点
     s.set_reuse_address(true)?;
+    // macOS 上多个进程绑定同一组播端口时，SO_REUSEADDR 不够，还需要 SO_REUSEPORT
+    #[cfg(target_os = "macos")]
+    s.set_reuse_port(true)?;
     s.set_nonblocking(true)?;
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT)).into())?;
     for ip in interfaces {
