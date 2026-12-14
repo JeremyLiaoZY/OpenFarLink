@@ -25,7 +25,7 @@ def main():
     arch = sys.argv[2] if len(sys.argv) > 2 else "amd64"
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
-        check=True, capture_output=True, text=True).stdout)
+        check=True, capture_output=True, encoding="utf-8").stdout)
     tun = next(p for p in meta["packages"] if p["name"] == "tun-rs")
     vendor = pathlib.Path(tun["manifest_path"]).parent / "vendor" / f"wintun-{VERSION}"
     dll = vendor / f"{arch}.dll"
