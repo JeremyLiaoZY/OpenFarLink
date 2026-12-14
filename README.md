@@ -2,220 +2,224 @@
 
 # OpenFarLink
 
-**Your devices, wherever they are, on one private LAN. No accounts, no servers to run.**
+**把你在各地的设备连成一个局域网。不需要账号，也不需要自己搭服务器。**
 
-English | [简体中文](README.zh-CN.md)
+[English](README.en.md) | 简体中文
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-![Status: early development](https://img.shields.io/badge/status-early%20development-orange)
-![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
+[![许可证：MIT 或 Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#许可证)
+![状态：早期开发](https://img.shields.io/badge/status-early%20development-orange)
+![平台：Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-informational)
 
 </div>
 
-OpenFarLink is a peer-to-peer virtual LAN for personal devices. Install it on the NAS at home, the desktop at the office, the laptop you travel with and the Raspberry Pi at your parents' place, and they behave as if they were plugged into the same router: each gets a fixed virtual IP and a name, and remote desktop, file sharing, SSH and games work unchanged.
+OpenFarLink 是面向个人设备的对等虚拟局域网。家里的 NAS、公司的电脑、出差带的笔记本、老家的树莓派，装上它以后就像插在同一台路由器上：每台设备有固定的虚拟 IP 和名字，远程桌面、文件共享、SSH、联机游戏都和在家里一样，不需要任何改动。
 
-There is no account to register and no server you must rent. Every device runs the same program; devices that can be reached from the internet volunteer to help others find each other and, when a direct path is impossible, to forward encrypted traffic. No company sits between you and your network.
+不用注册账号，也不用租服务器。每台设备运行同一个程序；能从公网访问的设备顺手帮其他设备牵线，实在无法直连时再帮忙转发加密后的数据。你和你的网络之间，没有哪家公司。
 
 > [!WARNING]
-> **Early development.** Windows and Linux builds work and are being tested on real networks, but the code has **not been security-audited**, and the protocol and on-disk formats may still change. Do not rely on it for anything important yet.
+> **早期开发中。** Windows 和 Linux 版本已经可以使用，正在真实网络中测试，但**尚未经过安全审计**，协议和数据格式还可能变化。请暂时不要用于重要场合。
 
-## Contents
+## 目录
 
-- [Features](#features)
-- [How it compares](#how-it-compares)
-- [How it works](#how-it-works)
-- [Security model](#security-model)
-- [Getting started](#getting-started)
-- [Running a public node](#running-a-public-node)
-- [Building from source](#building-from-source)
-- [Status and roadmap](#status-and-roadmap)
-- [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
+- [功能](#功能)
+- [与其他项目的比较](#与其他项目的比较)
+- [工作原理](#工作原理)
+- [安全模型](#安全模型)
+- [开始使用](#开始使用)
+- [运行公共节点](#运行公共节点)
+- [从源码构建](#从源码构建)
+- [现状与路线图](#现状与路线图)
+- [文档](#文档) · [参与](#参与) · [许可证](#许可证)
 
-## Features
+## 功能
 
-- **Direct connections first.** Devices punch through NAT and talk to each other directly, using port prediction and port collision for many symmetric NATs, UPnP-IGD / NAT-PMP / PCP port mapping, and IPv6 where available.
-- **Relays when needed, never in the clear.** If no direct path exists, traffic goes through your own devices or volunteer public nodes. Relays only ever see end-to-end encrypted QUIC packets.
-- **Names, not IP addresses.** `ssh nas.home.ofl.internal` works on every member; only the `.ofl.internal` suffix is handled, your other DNS is left alone.
-- **Access control.** Default-allow or default-deny per network, with rules by device, owner tag, protocol and port, enforced by the receiving device.
-- **Subnet routing.** Reach printers, cameras and other devices on a member's physical LAN without installing anything on them.
-- **Port forwarding.** Map a local port to a port on a remote device without touching network settings.
-- **LAN discovery across sites.** Optional, rate-limited forwarding of mDNS, SSDP and chosen UDP broadcasts, so casting and printer discovery work between locations.
-- **Multiple isolated networks.** One device can join, say, a family network and a work network that cannot see each other.
-- **Desktop app and CLI.** A Tauri tray app (English and Chinese) and the `ofl` command line, both talking to the `ofld` background service.
-- **Explains failures.** When a connection is relayed or fails, `ofl status` and the app say why (for example, both sides behind symmetric NAT) and what would fix it.
+- **优先直连**：设备穿过各自的 NAT 直接通信。对很多对称 NAT 也能用端口预测和端口碰撞打通；路由器支持时使用 UPnP-IGD、NAT-PMP、PCP 端口映射；有 IPv6 时使用 IPv6。
+- **需要时才转发，转发者看不到内容**：无法直连时，由你自己的设备或志愿者的公共节点转发。转发者只能接触端到端加密的 QUIC 包。
+- **用名字访问**：在任何成员上都能 `ssh nas.home.ofl.internal`。只接管 `.ofl.internal` 后缀，不影响你原有的 DNS。
+- **访问控制**：每个网络可设为默认允许或默认拒绝，按设备、归属标签、协议和端口设定规则，由接收方执行。
+- **子网路由**：经某台成员设备访问它所在局域网中的打印机、摄像头等设备，这些设备不需要安装任何东西。
+- **端口转发**：不改网卡设置，把本机端口映射到远端设备的端口。
+- **跨地点的局域网发现**：可选择转发 mDNS、SSDP 和指定端口的 UDP 广播，并限速，让投屏、打印机发现等功能跨地点工作。
+- **多个互相隔离的网络**：一台设备可以同时加入家庭网络和工作网络，两者互相看不到。
+- **桌面程序和命令行**：基于 Tauri 的托盘程序（支持中文和英文）和命令行 `ofl`，都通过后台服务 `ofld` 工作。
+- **说明原因**：使用转发或连接失败时，`ofl status` 和界面会说明原因（例如双方都在对称 NAT 之后）和解决办法。
 
-## How it compares
+## 与其他项目的比较
 
-Many good tools already connect devices. They mostly ask you to pick one of two trade-offs: use a vendor's hosted coordination service and account, or run and maintain your own server with a public IP. OpenFarLink tries a third way: every device is equal, devices with public reachability help the rest, and **membership is decided by signatures from your own admin devices**, not by whoever runs the infrastructure.
+把设备连起来的好工具已经不少，但大多要你二选一：用服务商托管的协调服务并注册账号，或者自己维护一台有公网 IP 的服务器。OpenFarLink 想走第三条路：所有设备地位相同，能从公网访问的设备帮助其他设备；**谁属于你的网络，由你自己的管理员设备签名决定**，而不是由运营基础设施的人决定。
 
-| | Account | Who coordinates | Usable without your own server | Who decides membership | Data plane |
+| | 账号 | 由谁协调 | 不自建服务器能否使用 | 谁决定成员 | 数据面 |
 |---|---|---|---|---|---|
-| **OpenFarLink** | None | Any reachable device: built-in seed nodes, volunteer public nodes, a DHT, or your own nodes | Yes | Your admin devices sign member certificates; keys never leave devices | QUIC, falls back to TCP on the same port |
-| [Tailscale](https://tailscale.com) | Required (identity provider login) | Tailscale's hosted coordination server (proprietary) | Yes | Your tailnet's admin console | WireGuard |
-| [Headscale](https://github.com/juanfont/headscale) | None (self-hosted) | Your Headscale server | No | Your Headscale server | WireGuard (Tailscale clients) |
-| [ZeroTier](https://www.zerotier.com) | Required for the hosted controller | ZeroTier's root servers, plus a hosted or self-hosted network controller | Yes | The network controller | Own protocol with emulated Ethernet (layer 2) |
-| [NetBird](https://netbird.io) | Required for the cloud service | NetBird cloud, or your own management, signal and relay services | Yes | The management service | WireGuard |
-| [Nebula](https://github.com/slackhq/nebula) | None | Lighthouses you run | No: needs a host with a stable public IP | Your certificate authority | Own Noise-based protocol |
-| [EasyTier](https://github.com/EasyTier/EasyTier) | None | Peers, optionally community shared nodes | Yes | Anyone who knows the network name and secret | Own tunnels over TCP, UDP, WSS or WireGuard |
+| **OpenFarLink** | 不需要 | 任何可达的设备：内置种子节点、志愿者公共节点、DHT，或你自己的节点 | 能 | 你的管理员设备签发成员证书，密钥不离开设备 | QUIC，UDP 不通时改走同一端口的 TCP |
+| [Tailscale](https://tailscale.com) | 需要（经身份提供商登录） | Tailscale 托管的协调服务器（不开源） | 能 | tailnet 的管理控制台 | WireGuard |
+| [Headscale](https://github.com/juanfont/headscale) | 不需要（自建） | 你的 Headscale 服务器 | 不能 | 你的 Headscale 服务器 | WireGuard（使用 Tailscale 客户端） |
+| [ZeroTier](https://www.zerotier.com) | 使用托管控制器时需要 | ZeroTier 的根服务器，加上托管或自建的网络控制器 | 能 | 网络控制器 | 自有协议，模拟以太网（二层） |
+| [NetBird](https://netbird.io) | 使用云服务时需要 | NetBird 云服务，或自建的管理、信令和中继服务 | 能 | 管理服务 | WireGuard |
+| [Nebula](https://github.com/slackhq/nebula) | 不需要 | 你运行的 lighthouse | 不能：需要一台公网 IP 固定的主机 | 你的证书颁发机构 | 基于 Noise 的自有协议 |
+| [EasyTier](https://github.com/EasyTier/EasyTier) | 不需要 | 设备之间互相协调，也可使用社区共享节点 | 能 | 任何知道网络名和密码的人 | 自有隧道，基于 TCP、UDP、WSS 或 WireGuard |
 
-*Based on each project's public documentation as of December 2026. Projects change; corrections are welcome.*
+*根据各项目截至 2026 年 12 月的公开文档整理。各项目都在变化，欢迎指正。*
 
-### What is actually different
+### 真正不同的地方
 
-1. **Neither an account nor a server.** It works out of the box with built-in seed nodes and volunteer public nodes, and it also works with only your own nodes if you prefer not to use public ones.
-2. **Infrastructure has no authority.** A network ID is the public key of a network key kept offline as a recovery phrase. It appoints admin devices, which sign member certificates. Nodes that coordinate or relay for you cannot add a device to your network, cannot read your traffic, and register you only under anonymous identifiers that change daily and that only members can compute. Compared with EasyTier, which is the closest project in spirit, this replaces a shared network secret with per-device keys and admin approval: a leaked invite still needs an admin to check the fingerprint, and a removed device can be locked out without re-keying everyone by hand.
-3. **A volunteer network that grows with its users.** Devices that are publicly reachable become public nodes after an hour of stable operation (with clear notice and a one-click opt-out). Devices behind address-restricted NATs can also relay, after being introduced by a public node. Once there are many nodes, devices find each other through a self-built Kademlia-style DHT instead of any fixed server.
-4. **QUIC end to end.** One QUIC connection per device pair carries everything. Where UDP is blocked, the same QUIC packets are carried over TCP on the same port.
+1. **既不要账号，也不要服务器**：内置种子节点和志愿者公共节点，装上即可使用；不想用公共节点时，只用自己的节点也能完整工作。
+2. **基础设施没有特权**：
+   - 网络 ID 是网络密钥的公钥，网络密钥以恢复短语的形式离线保存，只用来任命管理员设备；管理员设备签发成员证书。
+   - 为你协调或转发的节点不能把设备加入你的网络，看不到你的数据，也认不出你：设备只登记每天更换、只有成员才能算出的匿名标识。
+   - 与理念最接近的 EasyTier 相比，这里用每台设备各自的密钥和管理员批准，取代共享的网络密码。邀请链接泄露后，仍要管理员核对指纹才能加入；移除设备后，寻址密钥自动更换，不需要手动给所有设备换密码。
+3. **志愿者网络随用户一起增长**：
+   - 能从公网访问的设备稳定运行一小时后，自动成为公共节点。首次启动时会明确告知，并可一键关闭。
+   - 在只按 IP 过滤的 NAT 之后的设备，经公共节点介绍后也能承担转发。
+   - 节点多起来以后，设备通过自建的类 Kademlia DHT 互相寻找，不依赖任何固定的服务器。
+4. **全程 QUIC**：一对设备之间只有一条 QUIC 连接，承载所有业务。UDP 被封锁时，同样的 QUIC 包改经同一端口的 TCP 传送。
 
-### When you should choose something else
+### 这些情况下，你应该选别的项目
 
-- **You need macOS, iOS or Android clients today.** Tailscale, ZeroTier, NetBird and EasyTier all have mobile and desktop clients; OpenFarLink currently runs on Windows and Linux only.
-- **You need a mature, widely deployed product** with commercial support, SSO, audit logs or device posture checks. Tailscale and NetBird are built for this.
-- **You need layer 2** (Ethernet frames, non-IP protocols, bridging). ZeroTier emulates Ethernet; OpenFarLink only carries IP.
-- **You already run infrastructure and want everything on it**, with no involvement of anyone else's nodes. Headscale and Nebula fit well; OpenFarLink can do this too (use only your own nodes), but it is far less proven.
+- **现在就需要 macOS、iOS 或 Android 客户端**：Tailscale、ZeroTier、NetBird 和 EasyTier 都有移动端和桌面端；OpenFarLink 目前只支持 Windows 和 Linux。
+- **需要成熟、大规模部署的产品**，以及商业支持、单点登录、审计日志或设备合规检查：Tailscale 和 NetBird 正是为此设计的。
+- **需要二层网络**（以太网帧、非 IP 协议、桥接）：ZeroTier 模拟以太网；OpenFarLink 只传 IP 包。
+- **已经有自己的基础设施，希望完全不经过他人的节点**：Headscale 和 Nebula 很合适。OpenFarLink 也能这样用（只用自己的节点），但远没有它们经受过的检验多。
 
-## How it works
+## 工作原理
 
 ```mermaid
 flowchart LR
-  A["Device A"] -->|"1. direct, after hole punching"| B["Device B"]
-  A -.->|"2. relayed by one of your own devices"| M["Your device"] -.-> B
-  A -.->|"3. relayed by a public node"| P["Public node"] -.-> B
-  A -.->|"4. relayed by an introduced home device"| R["Device behind NAT"] -.-> B
+  A["设备 A"] -->|"1. 打洞后直连"| B["设备 B"]
+  A -.->|"2. 经你自己的设备转发"| M["你的设备"] -.-> B
+  A -.->|"3. 经公共节点转发"| P["公共节点"] -.-> B
+  A -.->|"4. 经介绍后由家庭设备转发"| R["NAT 之后的设备"] -.-> B
 ```
 
-- **Finding each other.** Each device stays connected to two or three helper nodes, preferring its own network's devices, then public nodes spread across different address ranges. There it registers only anonymous identifiers, `HMAC(addressing key, device key ‖ date)`. Peers look for each other via shared helpers, signed presence records, a hash ranking over known nodes, and finally the DHT.
-- **Connecting.** Coordination messages are end-to-end encrypted and signed; helpers pass them along without being able to read them. Both sides then probe each other's candidate addresses at the same time. If that fails, both present the same random ticket to a relay, which only forwards between two parties holding matching tickets, so it cannot be used as an open proxy.
-- **Choosing a relay.** Both sides exchange the relays they can use together with their round-trip times, and pick the one with the lowest combined latency. Public nodes can restrict themselves to forwarding within a region.
-- **Telling who can help.** A device checks whether it can be reached from the internet by having a node call it back from a new port, and having an ordinary third device call it back from an IP it has never contacted. Only devices that pass both become public nodes. Those that only pass the first (address-restricted NAT with stable port mapping) relay after an introduction.
+- **找到对方**：每台设备与两三个协助节点保持连接，优先选同网络的设备，其次是分散在不同网段的公共节点。设备在这些节点上只登记匿名标识 `HMAC(寻址密钥, 设备公钥 ‖ 日期)`。双方依次经共同的协助节点、签名的驻留记录、对已知节点的哈希排序，最后经 DHT 找到对方。
+- **建立连接**：协调内容端到端加密并签名，协助节点只负责转交，看不到内容。随后双方同时探测对方的候选地址。打不通时，双方向同一个转发者出示相同的随机票据；转发者只在持有相同票据的两方之间转发，因此不能被当作开放代理。
+- **选择转发者**：双方交换各自能用的转发者及往返时间，选两端延迟之和最小的。公共节点可以只为本地区的设备转发。
+- **判断谁能帮忙**：设备请节点从新端口回连自己，再请一台普通设备从本机从未联系过的 IP 回连。两项都通过的才成为公共节点；只通过第一项的（只按 IP 过滤、端口映射稳定的 NAT），经介绍后承担转发。
 
-The full design, including the reasoning behind each decision, is in the [design document](docs/DESIGN.md) (in Chinese).
+完整的设计和每项决定的理由，见[设计文档](docs/DESIGN.md)。
 
-## Security model
+## 安全模型
 
-| Party | Can | Cannot |
+| 角色 | 能做到 | 做不到 |
 |---|---|---|
-| A public node coordinating for you | See your IP address, when you are online, and which devices connect to each other | Read traffic, learn device names or network membership, add devices to your network |
-| A relay | See both IP addresses and traffic volume; drop or delay packets | Read or modify traffic; impersonate either side |
-| A leaked ordinary invite | Request to join | Join without an admin checking the fingerprint and approving |
-| A stolen admin device | Add and remove ordinary members until revoked | Appoint or revoke admins: only the network key, held as an offline recovery phrase, can |
+| 为你协调的公共节点 | 看到你的 IP、在线时间，以及哪些设备之间建立了连接 | 看到数据内容、得知设备名或网络成员、把设备加入你的网络 |
+| 转发者 | 看到双方 IP 和流量大小，丢弃或延迟数据包 | 看到或篡改数据内容，冒充任何一方 |
+| 泄露的普通邀请链接 | 申请加入 | 不经管理员核对指纹、批准就加入 |
+| 失窃的管理员设备 | 在被撤销前增减普通成员 | 任命或撤销管理员：只有离线保存为恢复短语的网络密钥才能做到 |
 
-- Cryptography is standard only: TLS 1.3 (via QUIC), Ed25519, HPKE, HMAC-SHA256. Nothing is home-made.
-- Device keys are generated locally and never leave the device. There is no web console and no password to phish.
-- Access rules are enforced by the receiving device, so a misbehaving sender cannot bypass them.
-- If metadata exposure to public nodes concerns you, turn off public nodes for a network and use only your own nodes.
+- 只使用标准密码学：TLS 1.3（经 QUIC）、Ed25519、HPKE、HMAC-SHA256，不自行设计算法。
+- 设备密钥在本地生成，永不离开设备。没有网页后台，也没有可以被钓鱼的密码。
+- 访问规则由接收方执行，发送方无法绕过。
+- 在意公共节点能看到的元数据时，可以为网络禁用公共节点，只用自己的节点。
 
-See section 10 of the design document for the full threat table, including known residual risks.
+完整的威胁表和已知的剩余风险，见设计文档第 10 节。
 
-## Getting started
+## 开始使用
 
 ### Windows
 
-Build the installer as described in [gui/README.md](gui/README.md), then run it as administrator. It installs the background service, the `ofl` command line and the desktop app, adds the firewall rules, and starts the app in the tray at login. Prebuilt releases will be published once the protocol stabilises.
+按 [gui/README.md](gui/README.md) 打包安装程序，以管理员身份运行。它会安装后台服务、命令行 `ofl` 和桌面程序，添加防火墙规则，并在登录后于托盘中启动界面。协议稳定后会发布预编译版本。
 
 ### Linux
 
-Build `ofld` and `ofl` ([see below](#building-from-source)), then install the service as root:
+构建 `ofld` 和 `ofl`（[见下文](#从源码构建)），以 root 身份安装服务：
 
 ```sh
 sudo ./ofld install
 ```
 
-This registers a systemd service and copies the programs into place. Members of the `openfarlink` group can use `ofl` without root.
+它会注册 systemd 服务并把程序复制到系统目录。`openfarlink` 组的成员无需 root 即可使用 `ofl`。
 
-### Create a network and add devices
+### 创建网络并添加设备
 
-On the first device, create a network and an invite:
+在第一台设备上创建网络并生成邀请：
 
 ```sh
 ofl create home
 ofl invite
 ```
 
-On another device, join with the invite link, then approve it on the first device after checking that the fingerprints match:
+在另一台设备上用邀请链接加入，再回到第一台设备，核对两边的指纹一致后批准：
 
 ```sh
-ofl join "<invite link>"     # on the new device
-ofl approve <fingerprint>    # on the first device
+ofl join "<邀请链接>"     # 在新设备上
+ofl approve <指纹>        # 在第一台设备上
 ```
 
-`ofl status` shows every device's virtual IP, name and current path (direct, relayed and through whom). The desktop app offers the same operations.
+`ofl status` 显示每台设备的虚拟 IP、名字和当前路径（直连，还是经谁转发）。桌面程序提供同样的操作。
 
-Other things to try:
+还可以试试：
 
 ```sh
-ofl rule add --from @alice --to nas --proto tcp --port 22,445   # allow alice's devices to reach the NAS
-ofl share 192.168.1.0/24                                       # offer this device's LAN to the network
+ofl rule add --from @小王 --to nas --proto tcp --port 22,445   # 允许小王的设备访问 NAS
+ofl share 192.168.1.0/24                                       # 把本机所在的局域网共享给网络
 ofl --help
 ```
 
-## Running a public node
+## 运行公共节点
 
-A machine with a public IP can help everyone's devices connect, including yours:
+有公网 IP 的机器可以帮助所有人的设备连接，也包括你自己的：
 
 ```sh
 sudo ./ofld install --public-only
 ```
 
-Allow **UDP 27272**, **UDP 27273** and **TCP 27272** through the firewall. You can cap monthly relay traffic and per-session bandwidth, and restrict relaying to a region by placing a `region.txt` of address ranges in the state directory. A [Dockerfile](docker/Dockerfile) is provided; host networking is recommended so that UDP source ports are not rewritten.
+在防火墙中放行 **UDP 27272**、**UDP 27273** 和 **TCP 27272**。可以限制每月转发的流量和单个会话的带宽；在状态目录中放一个列出网段的 `region.txt`，就只为本地区的设备转发。也提供 [Dockerfile](docker/Dockerfile)，建议使用主机网络，以免 UDP 源端口被改写。
 
-The project runs four seed nodes (Los Angeles, Hong Kong, Yiwu and Hangzhou) that are built into the program. The more people run public nodes, the faster and more resilient the network becomes.
+项目方在洛杉矶、香港、浙江义乌和浙江杭州运行了四个种子节点，已内置在程序中。运行公共节点的人越多，这张网就越快、越可靠。
 
-## Building from source
+## 从源码构建
 
-Requires Rust 1.91 or later and a C compiler.
+需要 Rust 1.91 以上和 C 编译器：
 
 ```sh
 cargo build --release -p ofl-daemon -p ofl-cli
 ```
 
-This produces `ofld` (background service) and `ofl` (command line) in `target/release`. The desktop app is built separately; see [gui/README.md](gui/README.md). For Linux binaries that run on older distributions, see the notes in [docs/TESTING.md](docs/TESTING.md).
+在 `target/release` 中得到后台服务 `ofld` 和命令行 `ofl`。桌面程序单独构建，见 [gui/README.md](gui/README.md)。要在较旧的 Linux 发行版上运行，见 [docs/TESTING.md](docs/TESTING.md) 中的说明。
 
-The workspace is split into small crates:
+代码分为多个小 crate：
 
-| Crate | Purpose |
+| Crate | 用途 |
 |---|---|
-| `ofl-identity` | Keys, network records, certificates, invites |
-| `ofl-transport` | QUIC over shared UDP sockets, relay paths, TCP fallback |
-| `ofl-nat` | NAT classification and hole punching |
-| `ofl-proto` | Wire messages between devices and nodes |
-| `ofl-assist` | What a node offers others: coordination, address probing, relaying, reachability checks |
-| `ofl-discovery`, `ofl-dht` | Public node directory and the DHT |
-| `ofl-net` | Virtual network interface and local DNS |
-| `ofl-node` | Ties everything together for one device |
-| `ofl-daemon`, `ofl-cli`, `ofl-api` | Background service, command line and the local API between them |
+| `ofl-identity` | 密钥、网络记录、证书、邀请 |
+| `ofl-transport` | 共享 UDP 套接字上的 QUIC、转发路径、TCP 备用通道 |
+| `ofl-nat` | NAT 类型判断和打洞 |
+| `ofl-proto` | 设备与节点之间的消息格式 |
+| `ofl-assist` | 节点为他人提供的协助：协调、地址探测、转发、可达性检查 |
+| `ofl-discovery`、`ofl-dht` | 公共节点名单和 DHT |
+| `ofl-net` | 虚拟网卡和本地 DNS |
+| `ofl-node` | 把以上各部分组合成一台设备 |
+| `ofl-daemon`、`ofl-cli`、`ofl-api` | 后台服务、命令行，以及两者之间的本地接口 |
 
-## Status and roadmap
+## 现状与路线图
 
-| Area | Status |
+| 方面 | 状态 |
 |---|---|
-| Own nodes, direct connections, relaying, membership | Done |
-| Names, access control, subnet routing, LAN discovery, desktop app | Done |
-| Public nodes, relaying for strangers, DHT | Done; DHT verified on the real network with five public nodes |
-| Classifying reachability, relaying by introduced devices | Done; the latter verified only in simulation so far |
-| macOS, Android, iOS | Planned after the desktop versions stabilise |
-| Security audit, stable protocol, prebuilt releases | Not yet |
+| 自己的节点、直连、转发、成员管理 | 已完成 |
+| 设备名、访问控制、子网路由、局域网发现、桌面程序 | 已完成 |
+| 公共节点、为陌生人转发、DHT | 已完成；DHT 已在 5 个公共节点的真实网络中验证 |
+| 判断可达性、经介绍的设备转发 | 已完成；后者目前只在模拟中验证 |
+| macOS、Android、iOS | 计划在桌面端稳定后开发 |
+| 安全审计、稳定的协议、预编译版本 | 尚未进行 |
 
-Connection scenarios are tested end to end in a network simulator built on Linux network namespaces, covering stable and symmetric port mapping, unfiltered, address-restricted and port-restricted NATs, router port mapping, packet loss, small MTUs, sleep, power loss and switching networks. See [docs/TESTING.md](docs/TESTING.md).
+各种连接场景都在基于 Linux 网络命名空间的模拟器中做端到端测试，涵盖稳定映射和对称 NAT、不过滤、只按 IP 过滤和按 IP 与端口过滤的 NAT、路由器端口映射、丢包、小 MTU、休眠、断电和切换网络。见 [docs/TESTING.md](docs/TESTING.md)。
 
-## Documentation
+## 文档
 
-- [Design document](docs/DESIGN.md): architecture, hole punching, identity and membership, relaying, security (Chinese)
-- [Testing guide](docs/TESTING.md): automated tests, NAT simulation, real-network tests (Chinese)
-- [Desktop app](gui/README.md): building the app and the Windows installer (Chinese)
+- [设计文档](docs/DESIGN.md)：架构、打洞、身份与成员管理、转发、安全
+- [测试指南](docs/TESTING.md)：自动测试、NAT 模拟、真实网络测试
+- [桌面程序](gui/README.md)：构建桌面程序和 Windows 安装程序
 
-## Contributing
+## 参与
 
-Issues for design discussion and bug reports are welcome, in English or Chinese. The protocol is not stable yet, so please open an issue before starting on a large change.
+欢迎通过 Issue 讨论设计、报告问题，中文或英文都可以。协议尚未稳定，开始较大的改动前请先开 Issue 沟通。
 
-## License
+## 许可证
 
-Licensed under either of
+可任选以下一种许可证使用本项目：
 
-- [Apache License, Version 2.0](LICENSE-APACHE)
+- [Apache License 2.0](LICENSE-APACHE)
 - [MIT License](LICENSE-MIT)
 
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+除非你明确声明，否则你有意提交并被纳入本项目的贡献，均按上述双许可证授权，不附加其他条款。
