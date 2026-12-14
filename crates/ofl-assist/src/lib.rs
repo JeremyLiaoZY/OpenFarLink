@@ -584,6 +584,8 @@ impl Assist {
     }
 
     /// 随机选一台愿意回连、且 IP 与目标不同的设备，请它回连 `target`。
+    ///
+    /// 请求者通常连着名单中的节点，回连若来自节点的 IP 会被它作废，因此优先选普通设备。
     async fn third_party(
         &self,
         requester: ClientId,
@@ -592,6 +594,15 @@ impl Assist {
     ) -> (ThirdParty, String) {
         let call = random::<8>();
         let (tx, rx) = oneshot::channel();
+        let nodes: HashSet<IpAddr> = self
+            .directory
+            .lock()
+            .unwrap()
+            .list()
+            .into_iter()
+            .flat_map(|(_, addrs, _)| addrs)
+            .map(|a| a.ip().to_canonical())
+            .collect();
         let chosen = {
             let mut s = self.state.lock().unwrap();
             let ip = target.ip().to_canonical();
@@ -602,6 +613,9 @@ impl Assist {
                 .filter_map(|(c, client)| Some((*c, client.ip?.to_canonical())))
                 .filter(|(_, other)| *other != ip)
                 .collect();
+            if candidates.iter().any(|(_, other)| !nodes.contains(other)) {
+                candidates.retain(|(_, other)| !nodes.contains(other));
+            }
             candidates.sort_unstable_by_key(|(c, _)| *c);
             let pick = (!candidates.is_empty())
                 .then(|| candidates[(u64::from_be_bytes(random()) % candidates.len() as u64) as usize]);
