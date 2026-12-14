@@ -118,13 +118,17 @@ flowchart LR
 
 ### Windows
 
-按 [gui/README.md](gui/README.md) 打包安装程序，以管理员身份运行。它会安装后台服务、命令行 `ofl` 和桌面程序，添加防火墙规则，并在登录后于托盘中启动界面。协议稳定后会发布预编译版本。
+从 [Releases](https://github.com/ksamwang/OpenFarLink/releases) 下载 `OpenFarLink-<版本>-windows-x86_64-setup.exe`，以管理员身份运行。它会安装后台服务、命令行 `ofl` 和桌面程序，添加防火墙规则，并在登录后于托盘中启动界面。界面支持中文和英文。
+
+只要命令行时，可下载同一页面的 `windows-x86_64.zip`，解压后以管理员身份运行 `ofld install`。
 
 ### Linux
 
-构建 `ofld` 和 `ofl`（[见下文](#从源码构建)），以 root 身份安装服务：
+从 [Releases](https://github.com/ksamwang/OpenFarLink/releases) 下载对应架构（x86_64 或 aarch64）的 `linux-*.tar.gz`，解压后以 root 身份安装服务。程序只依赖 glibc 2.17 以上，常见发行版都能运行。也可以[从源码构建](#从源码构建)。
 
 ```sh
+tar xzf openfarlink-<版本>-linux-x86_64.tar.gz
+cd openfarlink-<版本>-linux-x86_64
 sudo ./ofld install
 ```
 
@@ -164,7 +168,14 @@ ofl --help
 sudo ./ofld install --public-only
 ```
 
-在防火墙中放行 **UDP 27272**、**UDP 27273** 和 **TCP 27272**。可以限制每月转发的流量和单个会话的带宽；在状态目录中放一个列出网段的 `region.txt`，就只为本地区的设备转发。也提供 [Dockerfile](docker/Dockerfile)，建议使用主机网络，以免 UDP 源端口被改写。
+在防火墙中放行 **UDP 27272**、**UDP 27273** 和 **TCP 27272**。可以限制每月转发的流量和单个会话的带宽；在状态目录中放一个列出网段的 `region.txt`，就只为本地区的设备转发。也可以用容器运行，建议使用主机网络，以免 UDP 源端口被改写：
+
+```sh
+docker run -d --name openfarlink --restart unless-stopped --network host \
+  -v openfarlink:/var/lib/openfarlink ghcr.io/ksamwang/openfarlink
+```
+
+镜像由 [docker/Dockerfile](docker/Dockerfile) 构建。
 
 项目方在洛杉矶、香港、浙江义乌和浙江杭州运行了四个种子节点，已内置在程序中。运行公共节点的人越多，这张网就越快、越可靠。
 
@@ -176,7 +187,7 @@ sudo ./ofld install --public-only
 cargo build --release -p ofl-daemon -p ofl-cli
 ```
 
-在 `target/release` 中得到后台服务 `ofld` 和命令行 `ofl`。桌面程序单独构建，见 [gui/README.md](gui/README.md)。要在较旧的 Linux 发行版上运行，见 [docs/TESTING.md](docs/TESTING.md) 中的说明。
+在 `target/release` 中得到后台服务 `ofld` 和命令行 `ofl`。Windows 上还需把 Wintun 放到同一目录：`python scripts/wintun.py target/release`。桌面程序单独构建，见 [gui/README.md](gui/README.md)。要在较旧的 Linux 发行版上运行，见 [docs/TESTING.md](docs/TESTING.md) 中的说明。
 
 代码分为多个小 crate：
 
@@ -214,6 +225,10 @@ cargo build --release -p ofl-daemon -p ofl-cli
 ## 参与
 
 欢迎通过 Issue 讨论设计、报告问题，中文或英文都可以。协议尚未稳定，开始较大的改动前请先开 Issue 沟通。
+
+- [参与贡献](CONTRIBUTING.md)：开发环境、提交前的检查、代码风格和 PR 流程
+- [行为准则](CODE_OF_CONDUCT.md)
+- [安全政策](SECURITY.md)：发现安全漏洞请私下报告，不要开公开 Issue
 
 ## 许可证
 

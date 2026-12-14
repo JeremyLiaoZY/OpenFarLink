@@ -112,13 +112,17 @@ See section 10 of the design document for the full threat table, including known
 
 ### Windows
 
-Build the installer as described in [gui/README.md](gui/README.md), then run it as administrator. It installs the background service, the `ofl` command line and the desktop app, adds the firewall rules, and starts the app in the tray at login. Prebuilt releases will be published once the protocol stabilises.
+Download `OpenFarLink-<version>-windows-x86_64-setup.exe` from [Releases](https://github.com/ksamwang/OpenFarLink/releases) and run it as administrator. It installs the background service, the `ofl` command line and the desktop app, adds the firewall rules, and starts the app in the tray at login. The app is available in English and Chinese.
+
+If you only want the command line, download the `windows-x86_64.zip` from the same page, unpack it and run `ofld install` as administrator.
 
 ### Linux
 
-Build `ofld` and `ofl` ([see below](#building-from-source)), then install the service as root:
+Download the `linux-*.tar.gz` for your architecture (x86_64 or aarch64) from [Releases](https://github.com/ksamwang/OpenFarLink/releases), unpack it and install the service as root. The programs only need glibc 2.17 or later, so they run on common distributions. You can also [build from source](#building-from-source).
 
 ```sh
+tar xzf openfarlink-<version>-linux-x86_64.tar.gz
+cd openfarlink-<version>-linux-x86_64
 sudo ./ofld install
 ```
 
@@ -158,7 +162,14 @@ A machine with a public IP can help everyone's devices connect, including yours:
 sudo ./ofld install --public-only
 ```
 
-Allow **UDP 27272**, **UDP 27273** and **TCP 27272** through the firewall. You can cap monthly relay traffic and per-session bandwidth, and restrict relaying to a region by placing a `region.txt` of address ranges in the state directory. A [Dockerfile](docker/Dockerfile) is provided; host networking is recommended so that UDP source ports are not rewritten.
+Allow **UDP 27272**, **UDP 27273** and **TCP 27272** through the firewall. You can cap monthly relay traffic and per-session bandwidth, and restrict relaying to a region by placing a `region.txt` of address ranges in the state directory. You can also run it in a container; host networking is recommended so that UDP source ports are not rewritten:
+
+```sh
+docker run -d --name openfarlink --restart unless-stopped --network host \
+  -v openfarlink:/var/lib/openfarlink ghcr.io/ksamwang/openfarlink
+```
+
+The image is built from [docker/Dockerfile](docker/Dockerfile).
 
 The project runs four seed nodes (Los Angeles, Hong Kong, Yiwu and Hangzhou) that are built into the program. The more people run public nodes, the faster and more resilient the network becomes.
 
@@ -170,7 +181,7 @@ Requires Rust 1.91 or later and a C compiler.
 cargo build --release -p ofl-daemon -p ofl-cli
 ```
 
-This produces `ofld` (background service) and `ofl` (command line) in `target/release`. The desktop app is built separately; see [gui/README.md](gui/README.md). For Linux binaries that run on older distributions, see the notes in [docs/TESTING.md](docs/TESTING.md).
+This produces `ofld` (background service) and `ofl` (command line) in `target/release`. On Windows, also put Wintun next to them: `python scripts/wintun.py target/release`. The desktop app is built separately; see [gui/README.md](gui/README.md). For Linux binaries that run on older distributions, see the notes in [docs/TESTING.md](docs/TESTING.md).
 
 The workspace is split into small crates:
 
@@ -208,6 +219,10 @@ Connection scenarios are tested end to end in a network simulator built on Linux
 ## Contributing
 
 Issues for design discussion and bug reports are welcome, in English or Chinese. The protocol is not stable yet, so please open an issue before starting on a large change.
+
+- [Contributing guide](CONTRIBUTING.md): development setup, checks before submitting, code style and pull requests
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md): report vulnerabilities privately, not in public issues
 
 ## License
 
