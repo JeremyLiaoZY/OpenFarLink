@@ -111,11 +111,12 @@ pub fn remote_route(mux: &Mux, conn: &Connection) -> Option<Route> {
     mux.route_of(conn.path(PathId::ZERO)?.remote_address().ok()?)
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
 mod tests {
     use super::*;
 
-    /// 监听方有多个地址时，从对方所用的地址回应。Windows 不允许以 127.0.0.2 为来源，因此不测试。
+    /// 监听方有多个地址时，从对方所用的地址回应。Windows 不允许以 127.0.0.2 为来源，
+    /// macOS 的回环网卡默认没有 127.0.0.2，因此都不测试。
     #[tokio::test]
     async fn replies_from_the_contacted_address() {
         let (server, client) = (SecretKey::generate(), SecretKey::generate());
