@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ofl_api::{Request, Response};
@@ -15,13 +16,29 @@ use tauri::{
 /// 托盘提示的刷新间隔。
 const TRAY_REFRESH: Duration = Duration::from_secs(5);
 
+/// 界面语言是否为英文，由页面通过 [`set_lang`] 告知，用于托盘和本程序给出的提示。
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// 按界面语言选择文字。
+fn tr(zh: &str, en: &str) -> String {
+    if ENGLISH.load(Ordering::Relaxed) { en } else { zh }.into()
+}
+
 fn explain(e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
-        NotFound | ConnectionRefused => "无法连接后台服务。请确认已以管理员身份运行 ofld install".into(),
-        PermissionDenied if cfg!(windows) => "没有权限连接后台服务".into(),
-        PermissionDenied => "没有权限连接后台服务。请把当前用户加入 openfarlink 组后重新登录".into(),
-        _ => format!("与后台服务通信失败：{e}"),
+        NotFound | ConnectionRefused => tr(
+            "无法连接后台服务。请确认已以管理员身份运行 ofld install",
+            "Cannot reach the background service. Make sure ofld install was run as administrator",
+        ),
+        PermissionDenied if cfg!(windows) => {
+            tr("没有权限连接后台服务", "No permission to reach the background service")
+        }
+        PermissionDenied => tr(
+            "没有权限连接后台服务。请把当前用户加入 openfarlink 组后重新登录",
+            "No permission to reach the background service. Add your user to the openfarlink group and log in again",
+        ),
+        _ => tr("与后台服务通信失败：", "Failed to talk to the background service: ") + &e.to_string(),
     }
 }
 
@@ -45,7 +62,7 @@ async fn set_setting(key: String, value: String) -> Result<(), String> {
         || value.is_empty()
         || !value.bytes().all(|b| b.is_ascii_alphanumeric())
     {
-        return Err("无效的设置".into());
+        return Err(tr("无效的设置", "Invalid setting"));
     }
     tauri::async_runtime::spawn_blocking(move || {
         let request = Request::Set { key: key.clone(), value: value.clone() };
@@ -69,7 +86,10 @@ fn elevated_set(key: &str, value: &str) -> Result<(), String> {
     let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
     let cli = std::path::Path::new(&base).join("OpenFarLink").join("ofl.exe");
     if !cli.exists() {
-        return Err("找不到 ofl.exe，请先以管理员身份运行 ofld install".into());
+        return Err(tr(
+            "找不到 ofl.exe，请先以管理员身份运行 ofld install",
+            "ofl.exe not found. Run ofld install as administrator first",
+        ));
     }
     let path = cli.display().to_string().replace('\'', "''");
     let script = format!(
@@ -81,23 +101,42 @@ fn elevated_set(key: &str, value: &str) -> Result<(), String> {
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .map_err(|e| format!("无法请求管理员确认：{e}"))?;
+        .map_err(|e| {
+            tr("无法请求管理员确认：", "Cannot ask for administrator approval: ") + &e.to_string()
+        })?;
     match status.code() {
         Some(0) => Ok(()),
-        Some(1223) => Err("已取消".into()),
-        _ => Err("修改失败".into()),
+        // 用户在管理员确认中选择了“否”，界面不提示
+        Some(1223) => Err(CANCELLED.into()),
+        _ => Err(tr("修改失败", "The change failed")),
     }
 }
 
 #[cfg(not(windows))]
 fn elevated_set(_: &str, _: &str) -> Result<(), String> {
-    Err("此操作需要管理员权限".into())
+    Err(tr("此操作需要管理员权限", "This needs administrator rights"))
+}
+
+/// 用户取消管理员确认时返回的错误，界面据此不显示错误。
+const CANCELLED: &str = "CANCELLED";
+
+/// 页面切换语言时调用，托盘菜单随之更新。
+#[tauri::command]
+fn set_lang(app: AppHandle, lang: String) {
+    ENGLISH.store(lang == "en", Ordering::Relaxed);
+    if let Some(tray) = app.tray_by_id("main")
+        && let Ok(menu) = tray_menu(&app)
+    {
+        let _ = tray.set_menu(Some(menu));
+        let _ = tray.set_tooltip(Some(tray_text()));
+    }
 }
 
 /// 把邀请链接画成二维码（SVG），供手机扫描。
 #[tauri::command]
 fn qr(text: String) -> Result<String, String> {
-    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| format!("无法生成二维码：{e}"))?;
+    let code = qrcode::QrCode::new(text.as_bytes())
+        .map_err(|e| tr("无法生成二维码：", "Cannot create the QR code: ") + &e.to_string())?;
     Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
 }
 
@@ -109,10 +148,15 @@ fn show(app: &AppHandle) {
     }
 }
 
+fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let open =
+        MenuItem::with_id(app, "open", tr("打开 OpenFarLink", "Open OpenFarLink"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr("退出界面", "Quit"), true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &quit])
+}
+
 fn tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
-    let open = MenuItem::with_id(app, "open", "打开 OpenFarLink", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出界面", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = tray_menu(app)?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("OpenFarLink")
         .menu(&menu)
@@ -142,24 +186,36 @@ fn tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
 /// 托盘提示中显示在线设备数。
 fn tray_text() -> String {
     let Ok(Response::Status(s)) = send(&Request::Status) else {
-        return "OpenFarLink：后台服务未运行".into();
+        return tr("OpenFarLink：后台服务未运行", "OpenFarLink: background service not running");
     };
     let online: usize =
         s.networks.iter().map(|n| n.members.iter().filter(|m| !m.me && m.path.is_some()).count()).sum();
     let total: usize = s.networks.iter().map(|n| n.members.iter().filter(|m| !m.me).count()).sum();
-    let mut text = format!("OpenFarLink：{online}/{total} 台设备已连接");
+    let mut text = if ENGLISH.load(Ordering::Relaxed) {
+        format!("OpenFarLink: {online}/{total} devices connected")
+    } else {
+        format!("OpenFarLink：{online}/{total} 台设备已连接")
+    };
     let waiting: usize = s.networks.iter().map(|n| n.requests.len()).sum();
     if waiting > 0 {
-        text += &format!("，{waiting} 个加入申请待批准");
+        text += &if ENGLISH.load(Ordering::Relaxed) {
+            format!(", {waiting} join requests waiting")
+        } else {
+            format!("，{waiting} 个加入申请待批准")
+        };
     }
     text
 }
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![call, qr, set_setting])
+        .invoke_handler(tauri::generate_handler![call, qr, set_setting, set_lang])
         .setup(|app| {
             let tray = tray(app.handle())?;
+            // 开机自动启动时只在托盘中运行
+            if !std::env::args().any(|a| a == "--minimized") {
+                show(app.handle());
+            }
             std::thread::spawn(move || {
                 loop {
                     let _ = tray.set_tooltip(Some(tray_text()));
@@ -176,5 +232,5 @@ fn main() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("启动界面失败");
+        .expect("failed to start the GUI");
 }

@@ -472,7 +472,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Rule(RuleCommand::Check { from, to, proto, port }) => {
             let request = Request::Check { network, from, to, protocol: proto, port };
-            let Response::Check { allowed, reason } = client.call(&request)? else {
+            let Response::Check { allowed, reason, .. } = client.call(&request)? else {
                 bail!("后台服务的回复不符合预期");
             };
             println!("{}：{reason}", if allowed { "可以访问" } else { "不能访问" });

@@ -184,14 +184,38 @@ pub enum Request {
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Response {
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Status(Box<Status>),
-    Created { network: String, phrase: String },
-    Phrase { phrase: String },
-    Link { link: String },
-    Joined { network: String, waiting: bool, fingerprint: String },
-    Settings { settings: serde_json::Value },
-    Check { allowed: bool, reason: String },
+    Created {
+        network: String,
+        phrase: String,
+    },
+    Phrase {
+        phrase: String,
+    },
+    Link {
+        link: String,
+    },
+    Joined {
+        network: String,
+        waiting: bool,
+        fingerprint: String,
+    },
+    Settings {
+        settings: serde_json::Value,
+    },
+    Check {
+        allowed: bool,
+        reason: String,
+        /// 供界面翻译：`open`、`rule`、`denied` 或 `inactive`。
+        #[serde(default)]
+        verdict: String,
+        /// 放行的规则序号，从 1 开始。
+        #[serde(default)]
+        rule: Option<usize>,
+    },
 }
 
 /// 一条规则，各项格式同 `RuleAdd`。
@@ -319,6 +343,21 @@ pub struct Member {
     pub rtt_ms: Option<f64>,
     /// 未连接或未能直连的原因。
     pub reason: Option<String>,
+    /// 与 `path` 相同，供界面翻译。
+    #[serde(default)]
+    pub route: Option<RouteInfo>,
+    /// 与 `reason` 相同的原因代码，例如 `PEER_NOT_FOUND`。
+    #[serde(default)]
+    pub reason_code: Option<String>,
+}
+
+/// 当前路径。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouteInfo {
+    /// `direct`、`member`（经同网络设备转发）、`node`（经节点转发）或 `tcp`。
+    pub kind: String,
+    /// 直连和 TCP 时为对方地址，转发时为转发者的名称或 ID 开头。
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

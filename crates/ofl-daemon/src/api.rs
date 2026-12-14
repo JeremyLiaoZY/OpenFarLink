@@ -253,6 +253,19 @@ fn format_rule(view: &View, r: &Rule) -> api::Rule {
     }
 }
 
+fn route_info(view: &View, route: Route) -> api::RouteInfo {
+    let (kind, detail) = match route {
+        Route::Direct { addr, .. } => ("direct", addr.to_string()),
+        Route::Tcp { addr, .. } => ("tcp", addr.to_string()),
+        Route::Relay { via, member: true, .. } => {
+            let name = view.members.get(&via).map(|m| m.name.clone()).filter(|n| !n.is_empty());
+            ("member", name.unwrap_or_else(|| via.to_string()[..8].into()))
+        }
+        Route::Relay { via, member: false, .. } => ("node", via.to_string()[..8].into()),
+    };
+    api::RouteInfo { kind: kind.into(), detail }
+}
+
 fn parse_ip(s: Option<String>) -> anyhow::Result<Option<Ipv4Addr>> {
     s.map(|s| s.parse().with_context(|| format!("“{s}”不是 IPv4 地址"))).transpose()
 }
@@ -620,13 +633,20 @@ impl Server {
                 if protocol != Protocol::Icmp && port == 0 {
                     bail!("请指定端口");
                 }
-                let (allowed, reason) = match ofl_node::acl::verdict(&view, &from, &to, protocol, port) {
-                    None => (false, "其中一台设备目前不是正式成员（可能已过期或被暂停）".into()),
-                    Some(Verdict::Open) => (true, "网络设为全部互通，设备之间可以互相访问".into()),
-                    Some(Verdict::Rule(i)) => (true, format!("第 {} 条规则放行", i + 1)),
-                    Some(Verdict::Denied) => (false, "网络设为按需开放，没有规则放行这项访问".into()),
+                let found = ofl_node::acl::verdict(&view, &from, &to, protocol, port);
+                let rule = match found {
+                    Some(Verdict::Rule(i)) => Some(i + 1),
+                    _ => None,
                 };
-                return Ok(Response::Check { allowed, reason });
+                let (allowed, verdict, reason) = match found {
+                    None => (false, "inactive", "其中一台设备目前不是正式成员（可能已过期或被暂停）".into()),
+                    Some(Verdict::Open) => (true, "open", "网络设为全部互通，设备之间可以互相访问".into()),
+                    Some(Verdict::Rule(i)) => (true, "rule", format!("第 {} 条规则放行", i + 1)),
+                    Some(Verdict::Denied) => {
+                        (false, "denied", "网络设为按需开放，没有规则放行这项访问".into())
+                    }
+                };
+                return Ok(Response::Check { allowed, reason, verdict: verdict.into(), rule });
             }
             Request::ForwardAdd { network, device, port, local, bind } => {
                 let id = self.network(network.as_deref())?;
@@ -778,6 +798,8 @@ impl Server {
                         }),
                         rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
                         reason: peer.and_then(|p| p.reason).map(|r| r.to_string()),
+                        reason_code: peer.and_then(|p| p.reason).map(|r| r.code().into()),
+                        route: path.map(|r| route_info(v, r)),
                     }
                 })
                 .collect();

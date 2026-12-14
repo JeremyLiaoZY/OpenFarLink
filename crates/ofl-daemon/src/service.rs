@@ -9,7 +9,12 @@ pub use linux::{install, run, uninstall};
 /// 升级时先删除旧文件，正在运行的程序不受影响。
 fn copy_program(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    if from == to {
+    // 安装程序已把程序放在目标位置时不必复制，路径的大小写可能不同
+    let same = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if same(from, to) {
         return Ok(());
     }
     let temp = to.with_extension("new");

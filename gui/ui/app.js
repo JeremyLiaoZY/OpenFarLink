@@ -8,6 +8,16 @@ let status = null;
 // 当前页面：某个网络（及其中的分页、设备），或本机
 let view = { page: "network", net: null, tab: "devices", device: null };
 let lastError = null;
+// 界面语言：zh 或 en，默认跟随系统，可在侧栏切换
+let lang = savedLang() || (navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en");
+
+function savedLang() {
+  try {
+    return localStorage.getItem("ofl-lang");
+  } catch {
+    return null;
+  }
+}
 // 预览用的示例数据
 let sample = null;
 let checkerCache = null;
@@ -44,6 +54,12 @@ function h(tag, attrs, ...children) {
 
 const $ = (id) => document.getElementById(id);
 
+// 翻译：以中文原文为键，{0}、{1} 为参数。英文见 i18n.js，没有译文时显示原文
+function T(zh, ...args) {
+  const text = lang === "en" && Object.hasOwn(EN, zh) ? EN[zh] : zh;
+  return text.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
+}
+
 function select(options, value) {
   const el = h("select", {}, options.map(([v, text]) => h("option", { value: v }, text)));
   if (value !== undefined && value !== null) el.value = value;
@@ -67,7 +83,7 @@ function buttons(...list) {
   return h("div", { class: "buttons" }, ...list);
 }
 
-function cancelButton(text = "取消") {
+function cancelButton(text = T("取消")) {
   return h("button", { type: "button", class: "secondary", onclick: closeDialog }, text);
 }
 
@@ -103,17 +119,17 @@ function confirmDialog(title, text, action, danger = true) {
     h("h3", {}, title),
     h("p", {}, text),
     errorLine(),
-    buttons(cancelButton(), submit("确定", action, danger ? "danger" : "")),
+    buttons(cancelButton(), submit(T("确定"), action, danger ? "danger" : "")),
   );
 }
 
-function copyButton(text, label = "复制") {
+function copyButton(text, label = T("复制")) {
   const b = h("button", {
     type: "button",
     class: "secondary",
     onclick: async () => {
       await navigator.clipboard.writeText(text);
-      b.textContent = "已复制";
+      b.textContent = T("已复制");
     },
   }, label);
   return b;
@@ -148,10 +164,10 @@ function serviceOf(spec) {
 
 function serviceName(spec) {
   const s = serviceOf(spec);
-  if (s) return s.name;
+  if (s) return T(s.name);
   if (spec.protocol === "icmp") return "Ping";
-  const proto = spec.protocol ? spec.protocol.toUpperCase() : "任意协议";
-  return spec.ports ? `${proto} 端口 ${spec.ports}` : `${proto} 全部端口`;
+  const proto = spec.protocol ? spec.protocol.toUpperCase() : T("任意协议");
+  return spec.ports ? T("{0} 端口 {1}", proto, spec.ports) : T("{0} 全部端口", proto);
 }
 
 function owners(net) {
@@ -164,16 +180,16 @@ function member(net, id) {
 
 // 规则中“谁”的说明：任何设备、某人的所有设备或某台设备
 function whoName(net, key) {
-  if (!key) return "任何设备";
-  if (key.startsWith("@")) return `${key.slice(1)} 的所有设备`;
+  if (!key) return T("任何设备");
+  if (key.startsWith("@")) return T("{0} 的所有设备", key.slice(1));
   const m = member(net, key);
-  return m ? memberName(m) : `已移除的设备 ${key.slice(0, 8)}`;
+  return m ? memberName(m) : T("已移除的设备 {0}", key.slice(0, 8));
 }
 
 function whoOptions(net) {
   return [
-    ["", "任何设备"],
-    ...owners(net).map((o) => [`@${o}`, `${o} 的所有设备`]),
+    ["", T("任何设备")],
+    ...owners(net).map((o) => [`@${o}`, T("{0} 的所有设备", o)]),
     ...net.members.filter((m) => m.name).map((m) => [m.id, memberName(m)]),
   ];
 }
@@ -182,10 +198,10 @@ function whoOptions(net) {
 function servicePicker(spec, { allowAll = true, allowPing = true } = {}) {
   const list = SERVICES.filter((s) => (allowAll || s.key !== "all") && (allowPing || s.key !== "ping"));
   const current = serviceOf(spec);
-  const kind = select([...list.map((s) => [s.key, s.name]), ["custom", "自定义端口…"]],
+  const kind = select([...list.map((s) => [s.key, T(s.name)]), ["custom", T("自定义端口…")]],
     current && list.includes(current) ? current.key : "custom");
   const proto = select([["tcp", "TCP"], ["udp", "UDP"]], spec.protocol === "udp" ? "udp" : "tcp");
-  const ports = h("input", { type: "text", placeholder: "例如 8080 或 8000-8100", value: current ? "" : spec.ports || "" });
+  const ports = h("input", { type: "text", placeholder: T("例如 8080 或 8000-8100"), value: current ? "" : spec.ports || "" });
   const custom = h("div", { class: "row" }, proto, ports);
   const sync = () => { custom.hidden = kind.value !== "custom"; };
   kind.addEventListener("change", sync);
@@ -196,7 +212,7 @@ function servicePicker(spec, { allowAll = true, allowPing = true } = {}) {
       return { protocol: s.protocol || null, ports: s.ports || null, service: s };
     }
     const p = ports.value.replace(/\s/g, "");
-    if (!p) throw new Error("请填写端口");
+    if (!p) throw new Error(T("请填写端口"));
     return { protocol: proto.value, ports: p, service: null };
   };
   return { el: h("div", { class: "stack" }, kind, custom), read, kind, ports };
@@ -216,17 +232,17 @@ function editRule(net, index, preset = {}) {
   const to = select(whoOptions(net), old.to || "");
   const service = servicePicker(old);
   openDialog(
-    h("h3", {}, index == null ? "允许访问" : "修改规则"),
-    h("label", {}, "谁", from),
-    h("label", {}, "可以访问", to),
-    h("label", {}, "使用", service.el),
-    h("p", { class: "sub" }, "只需放行发起访问的一方，对方的回应会自动放行。"),
+    h("h3", {}, index == null ? T("允许访问") : T("修改规则")),
+    h("label", {}, T("谁"), from),
+    h("label", {}, T("可以访问"), to),
+    h("label", {}, T("使用"), service.el),
+    h("p", { class: "sub" }, T("只需放行发起访问的一方，对方的回应会自动放行。")),
     errorLine(),
-    buttons(cancelButton(), submit("保存", async () => {
+    buttons(cancelButton(), submit(T("保存"), async () => {
       const s = service.read();
       const spec = { from: from.value || null, to: to.value || null, protocol: s.protocol, ports: s.ports };
       if (spec.from && spec.from === spec.to && !spec.from.startsWith("@")) {
-        throw new Error("访问方和被访问方是同一台设备");
+        throw new Error(T("访问方和被访问方是同一台设备"));
       }
       const rules = net.rules.map(specOf);
       if (index == null) rules.push(spec); else rules[index] = spec;
@@ -237,8 +253,8 @@ function editRule(net, index, preset = {}) {
 
 function removeRule(net, index) {
   const spec = specOf(net.rules[index]);
-  confirmDialog("删除规则",
-    `不再允许${whoName(net, spec.from)}访问${whoName(net, spec.to)}的${serviceName(spec)}？`,
+  confirmDialog(T("删除规则"),
+    T("不再允许{0}访问{1}的{2}？", whoName(net, spec.from), whoName(net, spec.to), serviceName(spec)),
     () => saveAccess(net, { rules: net.rules.map(specOf).filter((_, i) => i !== index) }));
 }
 
@@ -250,17 +266,16 @@ function switchToDeny(net) {
   const me = net.members.find((m) => m.me);
   const mine = h("input", { type: "checkbox", checked: true });
   openDialog(
-    h("h3", {}, "改为按需开放"),
-    h("p", {}, "改为按需开放后，设备之间只有规则放行的访问才能进行，其他正在进行的访问会中断。" +
-      "设备之间仍保持连接，管理网络不受影响，随时可以改回全部互通。"),
-    net.rules.length > 0 && h("p", { class: "sub" }, `现有的 ${net.rules.length} 条规则会开始生效。`),
-    h("p", {}, "同时加入以下规则："),
-    h("label", { class: "check" }, ping, "所有设备之间可以互相 Ping，便于排查"),
-    me && h("label", { class: "check" }, mine, `本机（${memberName(me)}）可以访问所有设备`),
+    h("h3", {}, T("改为按需开放")),
+    h("p", {}, T("改为按需开放后，设备之间只有规则放行的访问才能进行，其他正在进行的访问会中断。设备之间仍保持连接，管理网络不受影响，随时可以改回全部互通。")),
+    net.rules.length > 0 && h("p", { class: "sub" }, T("现有的 {0} 条规则会开始生效。", net.rules.length)),
+    h("p", {}, T("同时加入以下规则：")),
+    h("label", { class: "check" }, ping, T("所有设备之间可以互相 Ping，便于排查")),
+    me && h("label", { class: "check" }, mine, T("本机（{0}）可以访问所有设备", memberName(me))),
     names.length > 0 && h("label", { class: "check" }, same,
-      `同一个人的设备之间可以互相访问（${names.join("、")}）`),
+      T("同一个人的设备之间可以互相访问（{0}）", names.join(T("、")))),
     errorLine(),
-    buttons(cancelButton(), submit("改为按需开放", async () => {
+    buttons(cancelButton(), submit(T("改为按需开放"), async () => {
       const rules = net.rules.map(specOf);
       const add = (spec) => {
         if (!rules.some((r) => JSON.stringify(r) === JSON.stringify(spec))) rules.push(spec);
@@ -274,21 +289,21 @@ function switchToDeny(net) {
 }
 
 function switchToOpen(net) {
-  confirmDialog("改为全部互通",
-    "所有设备都能互相访问。现有规则会保留，改回按需开放时重新生效。",
+  confirmDialog(T("改为全部互通"),
+    T("所有设备都能互相访问。现有规则会保留，改回按需开放时重新生效。"),
     () => saveAccess(net, { defaultDeny: false }), false);
 }
 
 // ── 网络操作 ──
 
 function createNetwork() {
-  const name = h("input", { type: "text", maxlength: "64", placeholder: "例如：家里" });
+  const name = h("input", { type: "text", maxlength: "64", placeholder: T("例如：家里") });
   openDialog(
-    h("h3", {}, "创建网络"),
-    h("label", {}, "网络名称", name),
-    h("p", { class: "sub" }, "本机会成为该网络的管理员。虚拟 IP 地址段随机选取。"),
+    h("h3", {}, T("创建网络")),
+    h("label", {}, T("网络名称"), name),
+    h("p", { class: "sub" }, T("本机会成为该网络的管理员。虚拟 IP 地址段随机选取。")),
     errorLine(),
-    buttons(cancelButton(), submit("创建", async () => {
+    buttons(cancelButton(), submit(T("创建"), async () => {
       const r = await api({ cmd: "create", name: name.value.trim(), range: null });
       view = { page: "network", net: r.network, tab: "devices", device: null };
       showPhrase(r.phrase);
@@ -301,33 +316,33 @@ function createNetwork() {
 function showPhrase(phrase) {
   const words = phrase.split(" ").map((w, i) => h("span", { "data-n": i + 1 }, w));
   openDialog(
-    h("h3", {}, "恢复短语"),
-    h("p", {}, "网络已创建。请把下面 24 个单词抄写在纸上并妥善保管，不要截图或存到网盘。"),
+    h("h3", {}, T("恢复短语")),
+    h("p", {}, T("网络已创建。请把下面 24 个单词抄写在纸上并妥善保管，不要截图或存到网盘。")),
     h("div", { class: "phrase" }, words),
     h("p", { class: "warn" },
-      "丢失后无法找回，也无法再任命或撤销管理员；拿到它的人可以控制整个网络。"),
+      T("丢失后无法找回，也无法再任命或撤销管理员；拿到它的人可以控制整个网络。")),
     h("p", { class: "sub" },
-      "抄写完成后，以管理员身份运行 ofl confirm-backup，从本机删除它。"),
-    buttons(h("button", { type: "button", onclick: closeDialog }, "我已抄写")),
+      T("抄写完成后，以管理员身份运行 ofl confirm-backup，从本机删除它。")),
+    buttons(h("button", { type: "button", onclick: closeDialog }, T("我已抄写"))),
   );
 }
 
 function joinNetwork() {
-  const link = h("textarea", { placeholder: "粘贴邀请链接" });
+  const link = h("textarea", { placeholder: T("粘贴邀请链接") });
   openDialog(
-    h("h3", {}, "加入网络"),
-    h("label", {}, "邀请链接", link),
+    h("h3", {}, T("加入网络")),
+    h("label", {}, T("邀请链接"), link),
     errorLine(),
-    buttons(cancelButton(), submit("加入", async () => {
+    buttons(cancelButton(), submit(T("加入"), async () => {
       const r = await api({ cmd: "join", link: link.value.trim() });
       view = { page: "network", net: r.network, tab: "devices", device: null };
       if (!r.waiting) return true;
       openDialog(
-        h("h3", {}, "等待批准"),
-        h("p", {}, "已提交申请。请把本机指纹告诉管理员，供其核对："),
+        h("h3", {}, T("等待批准")),
+        h("p", {}, T("已提交申请。请把本机指纹告诉管理员，供其核对：")),
         h("p", { class: "mono" }, r.fingerprint),
-        h("p", { class: "sub" }, "批准后会自动加入，可以关闭此窗口。"),
-        buttons(h("button", { type: "button", onclick: closeDialog }, "好")),
+        h("p", { class: "sub" }, T("批准后会自动加入，可以关闭此窗口。")),
+        buttons(h("button", { type: "button", onclick: closeDialog }, T("好"))),
       );
       return false;
     })),
@@ -338,12 +353,12 @@ function joinNetwork() {
 function invite(net) {
   const pre = h("input", { type: "checkbox" });
   openDialog(
-    h("h3", {}, `邀请设备加入“${net.name}”`),
-    h("label", { class: "check" }, pre, "预授权：对方无需批准即可加入"),
+    h("h3", {}, T("邀请设备加入“{0}”", net.name)),
+    h("label", { class: "check" }, pre, T("预授权：对方无需批准即可加入")),
     h("p", { class: "sub" },
-      "默认需要你核对指纹后批准。预授权的链接只能使用一次，任何拿到它的人都能加入，请只通过可信的途径发送。"),
+      T("默认需要你核对指纹后批准。预授权的链接只能使用一次，任何拿到它的人都能加入，请只通过可信的途径发送。")),
     errorLine(),
-    buttons(cancelButton(), submit("生成链接", async () => {
+    buttons(cancelButton(), submit(T("生成链接"), async () => {
       const r = await api({
         cmd: "invite", network: net.id, preauthorized: pre.checked,
         hours: null, name: "", owner: "", ipv4: null,
@@ -363,20 +378,20 @@ async function showLink(link, preauthorized) {
     qr.remove();
   }
   openDialog(
-    h("h3", {}, "邀请链接"),
+    h("h3", {}, T("邀请链接")),
     h("textarea", { readonly: true }, link),
     qr,
     h("p", { class: "sub" }, preauthorized
-      ? "对方打开 OpenFarLink，选择“加入网络”并粘贴链接，即可直接加入。"
-      : "对方加入后，这里会出现申请。核对对方告诉你的指纹后再批准。"),
-    buttons(copyButton(link, "复制链接"), h("button", { type: "button", onclick: closeDialog }, "完成")),
+      ? T("对方打开 OpenFarLink，选择“加入网络”并粘贴链接，即可直接加入。")
+      : T("对方加入后，这里会出现申请。核对对方告诉你的指纹后再批准。")),
+    buttons(copyButton(link, T("复制链接")), h("button", { type: "button", onclick: closeDialog }, T("完成"))),
   );
 }
 
 function ownerInput(net, value = "") {
   const id = "owners-list";
   return [
-    h("input", { type: "text", maxlength: "64", list: id, value, placeholder: "例如：小王，可留空" }),
+    h("input", { type: "text", maxlength: "64", list: id, value, placeholder: T("例如：小王，可留空") }),
     h("datalist", { id }, owners(net).map((o) => h("option", { value: o }))),
   ];
 }
@@ -385,14 +400,14 @@ function approve(net, req) {
   const name = h("input", { type: "text", maxlength: "64", value: req.name });
   const [owner, list] = ownerInput(net);
   openDialog(
-    h("h3", {}, "批准加入"),
-    h("p", {}, "请先与对方核对指纹，一致后再批准："),
+    h("h3", {}, T("批准加入")),
+    h("p", {}, T("请先与对方核对指纹，一致后再批准：")),
     h("p", { class: "mono" }, req.fingerprint),
-    h("label", {}, "设备名", name),
-    h("label", {}, "这是谁的设备", owner, list),
-    h("p", { class: "sub" }, "填写后，访问规则可以按人放行，例如“允许小王的所有设备访问 NAS”。"),
+    h("label", {}, T("设备名"), name),
+    h("label", {}, T("这是谁的设备"), owner, list),
+    h("p", { class: "sub" }, T("填写后，访问规则可以按人放行，例如“允许小王的所有设备访问 NAS”。")),
     errorLine(),
-    buttons(cancelButton(), submit("指纹一致，批准", async () => {
+    buttons(cancelButton(), submit(T("指纹一致，批准"), async () => {
       const n = name.value.trim();
       await api({ cmd: "approve", device: req.device, name: n && n !== req.name ? n : null });
       const o = owner.value.trim();
@@ -407,13 +422,13 @@ function editMember(net, m) {
   const name = h("input", { type: "text", maxlength: "64", value: m.name });
   const [owner, list] = ownerInput(net, m.owner);
   openDialog(
-    h("h3", {}, "修改设备"),
-    h("label", {}, "设备名", name),
-    h("label", {}, "这是谁的设备", owner, list),
+    h("h3", {}, T("修改设备")),
+    h("label", {}, T("设备名"), name),
+    h("label", {}, T("这是谁的设备"), owner, list),
     errorLine(),
-    buttons(cancelButton(), submit("保存", async () => {
+    buttons(cancelButton(), submit(T("保存"), async () => {
       const n = name.value.trim();
-      if (!n) throw new Error("设备名不能为空");
+      if (!n) throw new Error(T("设备名不能为空"));
       const o = owner.value.trim();
       await api({
         cmd: "update", network: net.id, device: m.id,
@@ -430,15 +445,55 @@ function memberName(m) {
 }
 
 function memberState(m) {
-  if (m.me) return h("span", { class: "sub" }, "本机");
-  if (m.standing === "expired") return h("span", { class: "bad" }, "证书已过期");
-  if (m.standing === "suspended") return h("span", { class: "bad" }, "已暂停");
+  if (m.me) return h("span", { class: "sub" }, T("本机"));
+  if (m.standing === "expired") return h("span", { class: "bad" }, T("证书已过期"));
+  if (m.standing === "suspended") return h("span", { class: "bad" }, T("已暂停"));
   if (m.path) {
-    const rtt = m.rtt_ms == null ? "" : `，${m.rtt_ms.toFixed(1)} ms`;
-    const cls = m.path.startsWith("直连") ? "ok" : "warn";
-    return h("span", { class: cls }, m.path + rtt);
+    const rtt = m.rtt_ms == null ? "" : T("，{0} ms", m.rtt_ms.toFixed(1));
+    const direct = m.route ? m.route.kind === "direct" : m.path.startsWith("直连");
+    return h("span", { class: direct ? "ok" : "warn" }, routeText(m) + rtt);
   }
-  return h("span", { class: "sub" }, m.reason || "未连接");
+  return h("span", { class: "sub" }, reasonText(m) || T("未连接"));
+}
+
+// 后台的连接说明是中文，界面按代码翻译；旧版后台没有代码时显示原文
+function routeText(m) {
+  const r = m.route;
+  if (!r) return m.path;
+  const text = {
+    direct: "直连 {0}", member: "经同网络设备 {0} 转发", node: "经节点 {0} 转发", tcp: "经 TCP 连接 {0}",
+  }[r.kind];
+  return text ? T(text, r.detail) : m.path;
+}
+
+const REASONS = {
+  NO_NODE: "没有可达的节点。请检查网络，确认没有封锁 UDP，或添加节点",
+  PEER_NOT_FOUND: "对方离线，或双方没有共同的节点",
+  BOTH_NAT_HARD: "双方的 NAT 都难以打洞。可在任意一方开启 IPv6 或路由器 UPnP，或开启转发",
+  PROBE_TIMEOUT: "探测没有回应，请检查双方的防火墙是否允许 UDP",
+  NO_RELAY: "没有可用的转发者。可在自己的公网设备上开启转发",
+  RELAY_DISABLED: "网络策略或本机设置禁止转发",
+  CERT_EXPIRED: "成员证书已过期。请让管理员恢复该设备，并检查系统时间",
+  NOT_MEMBER: "对方或本机已不是网络成员，请联系管理员",
+  PEER_LEFT: "对方已自行退出网络，可由管理员移除",
+  AUTH_FAILED: "对方的密钥与预期不符，可能有人冒充",
+  VERSION_MISMATCH: "双方的协议版本不同，请升级",
+};
+
+function reasonText(m) {
+  const text = m.reason_code && REASONS[m.reason_code];
+  return text ? T(text) : m.reason;
+}
+
+// 访问检查的结论
+function checkText(r) {
+  const text = {
+    open: "网络设为全部互通，设备之间可以互相访问",
+    denied: "网络设为按需开放，没有规则放行这项访问",
+    inactive: "其中一台设备目前不是正式成员（可能已过期或被暂停）",
+    rule: "第 {0} 条规则放行",
+  }[r.verdict];
+  return text ? T(text, r.rule) : r.reason;
 }
 
 function go(change) {
@@ -465,16 +520,16 @@ function renderSidebar() {
     items.push(h("button", {
       class: "local" + (view.page === "local" ? " active" : ""),
       onclick: () => go({ page: "local", device: null }),
-    }, "本机"));
+    }, T("本机")));
   }
   $("networks").replaceChildren(...items);
   const joins = status ? status.joins : [];
   $("joins").replaceChildren(...joins.map((j) => h("div", { class: "notice" + (j.error ? " error" : "") },
-    j.error ? `加入“${j.name}”失败：${j.error}` : `正在等待“${j.name}”的管理员批准`,
+    j.error ? T("加入“{0}”失败：{1}", j.name, j.error) : T("正在等待“{0}”的管理员批准", j.name),
     h("button", {
       class: "link",
       onclick: () => api({ cmd: "cancel-join", network: j.network }).then(refresh, alertError),
-    }, "取消"),
+    }, T("取消")),
   )));
 }
 
@@ -485,20 +540,18 @@ function renderBanner() {
     for (const n of status.notices) items.push(h("div", { class: "notice" }, n));
     if (status.assist.notice_needed) {
       items.push(h("div", { class: "notice" },
-        "本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时转发" +
-        "两台设备之间端到端加密的数据。本机无法查看这些数据，也不会成为他人上网的出口。" +
-        "转发默认不限流量，本机的公网地址会出现在公共节点名单中。可在“本机”页中调整。",
+        T("本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时转发两台设备之间端到端加密的数据。本机无法查看这些数据，也不会成为他人上网的出口。转发默认不限流量，本机的公网地址会出现在公共节点名单中。可在“本机”页中调整。"),
         h("button", {
           class: "link",
           onclick: () => api({ cmd: "acknowledge" }).then(refresh, alertError),
-        }, "知道了")));
+        }, T("知道了"))));
     }
   }
   $("banner").replaceChildren(...items);
 }
 
 function tabs() {
-  const list = [["devices", "设备"], ["access", "访问控制"], ["settings", "网络设置"]];
+  const list = [["devices", T("设备")], ["access", T("访问控制")], ["settings", T("网络设置")]];
   return h("div", { class: "tabs" }, list.map(([key, text]) => h("button", {
     class: view.tab === key ? "active" : "",
     onclick: () => go({ tab: key, device: null }),
@@ -509,7 +562,7 @@ function renderNetwork(net) {
   const parts = [
     h("h1", {}, net.name),
     h("p", { class: "sub" },
-      [net.range, net.domain && `设备名后缀 ${net.domain}`, net.admin ? "本机是管理员" : "只有管理员能修改设置"]
+      [net.range, net.domain && T("设备名后缀 {0}", net.domain), net.admin ? T("本机是管理员") : T("只有管理员能修改设置")]
         .filter(Boolean).join(" · ")),
     tabs(),
   ];
@@ -526,46 +579,46 @@ function renderDevices(net) {
   const asks = net.admin ? net.members.flatMap((m) => m.offered_subnets
     .filter((s) => !m.subnets.includes(s)).map((s) => ({ m, s }))) : [];
   if (asks.length) {
-    parts.push(h("h2", {}, "共享局域网的申请"), h("table", {}, h("tbody", {}, asks.map(({ m, s }) => h("tr", {},
-      h("td", {}, `${memberName(m)} 请求共享 `, h("span", { class: "mono" }, s)),
-      h("td", { class: "row end" }, h("button", { onclick: () => approveSubnet(net, m, s) }, "批准")),
+    parts.push(h("h2", {}, T("共享局域网的申请")), h("table", {}, h("tbody", {}, asks.map(({ m, s }) => h("tr", {},
+      h("td", {}, T("{0} 请求共享", memberName(m)), " ", h("span", { class: "mono" }, s)),
+      h("td", { class: "row end" }, h("button", { onclick: () => approveSubnet(net, m, s) }, T("批准"))),
     )))));
   }
   if (net.admin && net.requests.length) {
-    parts.push(h("h2", {}, "加入申请"), h("table", {}, h("tbody", {}, net.requests.map((r) => h("tr", {},
-      h("td", {}, r.name || "未命名设备", h("span", { class: "small mono" }, r.fingerprint)),
+    parts.push(h("h2", {}, T("加入申请")), h("table", {}, h("tbody", {}, net.requests.map((r) => h("tr", {},
+      h("td", {}, r.name || T("未命名设备"), h("span", { class: "small mono" }, r.fingerprint)),
       h("td", { class: "row end" },
-        h("button", { onclick: () => approve(net, r) }, "核对并批准"),
+        h("button", { onclick: () => approve(net, r) }, T("核对并批准")),
         h("button", {
           class: "secondary",
-          onclick: () => confirmDialog("拒绝申请", `拒绝“${r.name || r.fingerprint}”加入？`,
+          onclick: () => confirmDialog(T("拒绝申请"), T("拒绝“{0}”加入？", r.name || r.fingerprint),
             () => api({ cmd: "deny", device: r.device })),
-        }, "拒绝")),
+        }, T("拒绝"))),
     )))));
   }
 
-  parts.push(h("h2", {}, "设备"));
+  parts.push(h("h2", {}, T("设备")));
   parts.push(h("table", { class: "clickable" },
-    h("thead", {}, h("tr", {}, h("th", {}, "名称"), h("th", {}, "虚拟 IP"), h("th", {}, "连接"))),
+    h("thead", {}, h("tr", {}, h("th", {}, T("名称")), h("th", {}, T("虚拟 IP")), h("th", {}, T("连接")))),
     h("tbody", {}, net.members.map((m) => h("tr", { onclick: () => go({ device: m.id }) },
       h("td", {}, memberName(m),
         m.owner && h("span", { class: "tag" }, m.owner),
-        m.admin && h("span", { class: "tag" }, "管理员"),
+        m.admin && h("span", { class: "tag" }, T("管理员")),
         m.dns_name && h("span", { class: "small mono" }, m.dns_name)),
       h("td", { class: "mono" }, m.ipv4 || ""),
       h("td", {}, memberState(m)),
     ))),
   ));
-  parts.push(h("p", { class: "sub" }, "点击设备查看详情和谁能访问它。"));
-  if (net.admin) parts.push(h("div", { class: "row actions" }, h("button", { onclick: () => invite(net) }, "邀请设备")));
+  parts.push(h("p", { class: "sub" }, T("点击设备查看详情和谁能访问它。")));
+  if (net.admin) parts.push(h("div", { class: "row actions" }, h("button", { onclick: () => invite(net) }, T("邀请设备"))));
 
   const lans = net.members.flatMap((m) => m.subnets.map((s) => ({ m, s })));
   if (lans.length) {
-    parts.push(h("h2", {}, "可访问的局域网"));
-    parts.push(h("p", { class: "sub" }, "这些设备共享了所在的局域网，可以直接访问其中没有安装 OpenFarLink 的设备，例如打印机、摄像头。"));
+    parts.push(h("h2", {}, T("可访问的局域网")));
+    parts.push(h("p", { class: "sub" }, T("这些设备共享了所在的局域网，可以直接访问其中没有安装 OpenFarLink 的设备，例如打印机、摄像头。")));
     parts.push(h("table", {}, h("tbody", {}, lans.map(({ m, s }) => h("tr", {},
       h("td", { class: "mono" }, s),
-      h("td", {}, `经 ${memberName(m)}`),
+      h("td", {}, T("经 {0}", memberName(m))),
       h("td", {}, subnetState(m, s)))))));
   }
 
@@ -579,11 +632,11 @@ function subnetState(m, s) {
   const offered = m.offered_subnets.includes(s);
   if (approved && offered) {
     return m.inactive_subnets.includes(s)
-      ? h("span", { class: "bad" }, "未生效：与网络地址段或其他设备共享的网段重叠")
-      : h("span", { class: "ok" }, "可以访问");
+      ? h("span", { class: "bad" }, T("未生效：与网络地址段或其他设备共享的网段重叠"))
+      : h("span", { class: "ok" }, T("可以访问"));
   }
-  if (approved) return h("span", { class: "warn" }, "已批准，等待该设备开启共享");
-  return h("span", { class: "warn" }, "等待管理员批准");
+  if (approved) return h("span", { class: "warn" }, T("已批准，等待该设备开启共享"));
+  return h("span", { class: "warn" }, T("等待管理员批准"));
 }
 
 function setSubnets(net, m, list) {
@@ -591,28 +644,28 @@ function setSubnets(net, m, list) {
 }
 
 function approveSubnet(net, m, s) {
-  confirmDialog("批准共享局域网",
-    `批准后，网络中的其他设备可以访问“${memberName(m)}”所在的局域网 ${s}。访问规则同样适用。`,
+  confirmDialog(T("批准共享局域网"),
+    T("批准后，网络中的其他设备可以访问“{0}”所在的局域网 {1}。访问规则同样适用。", memberName(m), s),
     () => setSubnets(net, m, [...m.subnets, s]), false);
 }
 
 function renderSubnets(net, m) {
   const all = [...new Set([...m.subnets, ...m.offered_subnets])];
   if (!all.length) {
-    return m.me ? [h("h2", {}, "共享的局域网"), h("p", { class: "sub" }, "本机没有共享所在的局域网，可在“本机”页中设置。")] : [];
+    return m.me ? [h("h2", {}, T("共享的局域网")), h("p", { class: "sub" }, T("本机没有共享所在的局域网，可在“本机”页中设置。"))] : [];
   }
   return [
-    h("h2", {}, "共享的局域网"),
+    h("h2", {}, T("共享的局域网")),
     h("table", {}, h("tbody", {}, all.map((s) => h("tr", {},
       h("td", { class: "mono" }, s),
       h("td", {}, subnetState(m, s)),
       net.admin && h("td", { class: "row end" }, m.subnets.includes(s)
         ? h("button", {
           class: "link danger-text",
-          onclick: () => confirmDialog("取消批准", `其他设备将不能再经“${memberName(m)}”访问 ${s}。`,
+          onclick: () => confirmDialog(T("取消批准"), T("其他设备将不能再经“{0}”访问 {1}。", memberName(m), s),
             () => setSubnets(net, m, m.subnets.filter((x) => x !== s))),
-        }, "取消批准")
-        : h("button", { class: "link", onclick: () => approveSubnet(net, m, s) }, "批准")),
+        }, T("取消批准"))
+        : h("button", { class: "link", onclick: () => approveSubnet(net, m, s) }, T("批准"))),
     )))),
   ];
 }
@@ -626,52 +679,52 @@ function rulesFor(net, m) {
 function ruleActions(net, i) {
   if (!net.admin) return null;
   return h("td", { class: "row end" },
-    h("button", { class: "link", onclick: () => editRule(net, i) }, "修改"),
-    h("button", { class: "link danger-text", onclick: () => removeRule(net, i) }, "删除"));
+    h("button", { class: "link", onclick: () => editRule(net, i) }, T("修改")),
+    h("button", { class: "link danger-text", onclick: () => removeRule(net, i) }, T("删除")));
 }
 
 function renderDevice(net, m) {
   const parts = [
-    h("div", { class: "row" }, h("button", { class: "link back", onclick: () => go({ device: null }) }, "← 全部设备")),
-    h("h2", {}, memberName(m), m.me && h("span", { class: "tag" }, "本机"), m.admin && h("span", { class: "tag" }, "管理员")),
+    h("div", { class: "row" }, h("button", { class: "link back", onclick: () => go({ device: null }) }, T("← 全部设备"))),
+    h("h2", {}, memberName(m), m.me && h("span", { class: "tag" }, T("本机")), m.admin && h("span", { class: "tag" }, T("管理员"))),
     facts([
-      ["归属", m.owner || "未设置"],
-      ["虚拟 IP", m.ipv4 || "无"],
-      ["设备名", m.dns_name || "无"],
-      ["指纹", m.fingerprint],
-      ["连接", memberState(m)],
+      [T("归属"), m.owner || T("未设置")],
+      [T("虚拟 IP"), m.ipv4 || T("无")],
+      [T("设备名"), m.dns_name || T("无")],
+      [T("指纹"), m.fingerprint],
+      [T("连接"), memberState(m)],
     ]),
   ];
   if (net.admin) {
     parts.push(h("div", { class: "row" },
-      h("button", { class: "secondary", onclick: () => editMember(net, m) }, "修改名称和归属"),
+      h("button", { class: "secondary", onclick: () => editMember(net, m) }, T("修改名称和归属")),
       !m.me && h("button", {
         class: "danger",
-        onclick: () => confirmDialog("移除设备", `把“${memberName(m)}”移出网络“${net.name}”？它会立即断开。`,
+        onclick: () => confirmDialog(T("移除设备"), T("把“{0}”移出网络“{1}”？它会立即断开。", memberName(m), net.name),
           async () => { await api({ cmd: "remove", network: net.id, device: m.id }); view.device = null; }),
-      }, "移出网络")));
+      }, T("移出网络"))));
   }
 
   parts.push(...renderSubnets(net, m));
 
-  parts.push(h("h2", {}, "谁能访问这台设备"));
+  parts.push(h("h2", {}, T("谁能访问这台设备")));
   if (!net.default_deny) {
-    parts.push(h("p", {}, "网络设为全部互通，所有设备都能访问它。"));
-    if (net.admin) parts.push(h("p", { class: "sub" }, "想只允许部分设备访问，请在“访问控制”中改为按需开放。"));
+    parts.push(h("p", {}, T("网络设为全部互通，所有设备都能访问它。")));
+    if (net.admin) parts.push(h("p", { class: "sub" }, T("想只允许部分设备访问，请在“访问控制”中改为按需开放。")));
   } else {
     const list = rulesFor(net, m);
-    if (!list.length) parts.push(h("p", {}, "其他设备不能主动访问它。它主动发起的访问不受影响。"));
+    if (!list.length) parts.push(h("p", {}, T("其他设备不能主动访问它。它主动发起的访问不受影响。")));
     else {
       parts.push(h("table", {}, h("tbody", {}, list.map(({ spec, i }) => h("tr", {},
         h("td", {}, whoName(net, spec.from)),
         h("td", {}, serviceName(spec)),
-        h("td", { class: "sub" }, spec.to === m.id ? "" : `规则对象：${whoName(net, spec.to)}`),
+        h("td", { class: "sub" }, spec.to === m.id ? "" : T("规则对象：{0}", whoName(net, spec.to))),
         ruleActions(net, i),
       )))));
     }
     if (net.admin) {
       parts.push(h("div", { class: "row actions" },
-        h("button", { onclick: () => editRule(net, null, { to: m.id }) }, "允许访问")));
+        h("button", { onclick: () => editRule(net, null, { to: m.id }) }, T("允许访问"))));
     }
   }
   return parts;
@@ -681,28 +734,28 @@ function syncNote(net) {
   const others = net.members.filter((m) => !m.me && m.standing === "member");
   const offline = others.filter((m) => !m.path).length;
   return h("p", { class: "sub" }, offline
-    ? `修改会立即送达在线的设备，${offline} 台离线设备在下次连接时生效。`
-    : "修改会立即送达所有设备。");
+    ? T("修改会立即送达在线的设备，{0} 台离线设备在下次连接时生效。", offline)
+    : T("修改会立即送达所有设备。"));
 }
 
 function renderAccess(net) {
-  const parts = [h("h2", {}, "访问模式")];
+  const parts = [h("h2", {}, T("访问模式"))];
   const mode = (deny, title, text) => h("div", { class: "choice" + (net.default_deny === deny ? " active" : "") },
     h("div", {}, h("strong", {}, title), h("div", { class: "sub" }, text)),
-    net.default_deny === deny ? h("span", { class: "ok" }, "当前")
+    net.default_deny === deny ? h("span", { class: "ok" }, T("当前"))
       : net.admin && h("button", {
         class: "secondary",
         onclick: () => (deny ? switchToDeny(net) : switchToOpen(net)),
-      }, "改用"));
-  parts.push(mode(false, "全部互通", "网络中的设备可以互相访问，适合只有自己设备的网络。"));
-  parts.push(mode(true, "按需开放", "只有规则放行的访问才能进行，适合与家人、同事共用的网络。"));
+      }, T("改用")));
+  parts.push(mode(false, T("全部互通"), T("网络中的设备可以互相访问，适合只有自己设备的网络。")));
+  parts.push(mode(true, T("按需开放"), T("只有规则放行的访问才能进行，适合与家人、同事共用的网络。")));
 
   if (net.default_deny) {
-    parts.push(h("h2", {}, "放行的访问"));
-    if (!net.rules.length) parts.push(h("p", {}, "还没有规则，设备之间不能主动互访。"));
+    parts.push(h("h2", {}, T("放行的访问")));
+    if (!net.rules.length) parts.push(h("p", {}, T("还没有规则，设备之间不能主动互访。")));
     else {
       parts.push(h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "谁"), h("th", {}, "可以访问"), h("th", {}, "使用"), net.admin && h("th", {}))),
+        h("thead", {}, h("tr", {}, h("th", {}, T("谁")), h("th", {}, T("可以访问")), h("th", {}, T("使用")), net.admin && h("th", {}))),
         h("tbody", {}, net.rules.map((r, i) => {
           const spec = specOf(r);
           return h("tr", {},
@@ -713,14 +766,14 @@ function renderAccess(net) {
         }))));
     }
     if (net.admin) {
-      parts.push(h("div", { class: "row actions" }, h("button", { onclick: () => editRule(net, null) }, "允许访问")));
+      parts.push(h("div", { class: "row actions" }, h("button", { onclick: () => editRule(net, null) }, T("允许访问"))));
       parts.push(syncNote(net));
     }
   } else if (net.rules.length) {
-    parts.push(h("p", { class: "sub" }, `已保存 ${net.rules.length} 条规则，改为按需开放后生效。`));
+    parts.push(h("p", { class: "sub" }, T("已保存 {0} 条规则，改为按需开放后生效。", net.rules.length)));
   }
 
-  parts.push(h("h2", {}, "为什么连不上"));
+  parts.push(h("h2", {}, T("为什么连不上")));
   // 定时刷新时保留已填写的内容和检查结果，设备或规则变化时才重建
   const key = [net.id, net.policy_version, ...net.members.map((m) => m.id + m.name)].join();
   if (!checkerCache || checkerCache.key !== key) checkerCache = { key, el: checker(net) };
@@ -742,21 +795,21 @@ function checker(net) {
       const s = service.read();
       const first = (s.ports || "").split(/[,-]/)[0];
       const port = first ? Number(first) : 0;
-      if (s.protocol !== "icmp" && !(port >= 1 && port <= 65535)) throw new Error("端口无效");
+      if (s.protocol !== "icmp" && !(port >= 1 && port <= 65535)) throw new Error(T("端口无效"));
       const r = await api({ cmd: "check", network: net.id, from: from.value, to: to.value, protocol: s.protocol, port });
-      result.append(h("p", { class: r.allowed ? "ok" : "bad" }, r.allowed ? "可以访问" : "不能访问", "：", r.reason));
+      result.append(h("p", { class: r.allowed ? "ok" : "bad" }, r.allowed ? T("能访问") : T("不能访问"), T("："), checkText(r)));
       const target = member(net, to.value);
       if (r.allowed && target && !target.me && !target.path) {
-        result.append(h("p", { class: "sub" }, `规则允许，但“${memberName(target)}”目前未连接：${target.reason || "可能已离线"}`));
+        result.append(h("p", { class: "sub" }, T("规则允许，但“{0}”目前未连接：{1}", memberName(target), reasonText(target) || T("可能已离线"))));
       }
       if (!r.allowed && net.admin && net.default_deny) {
         result.append(h("button", {
           class: "secondary",
           onclick: () => editRule(net, null, { from: from.value, to: to.value, protocol: s.protocol, ports: s.ports }),
-        }, "添加规则放行"));
+        }, T("添加规则放行")));
       }
       if (r.allowed && s.protocol !== "icmp") {
-        result.append(h("p", { class: "sub" }, "如果仍然连不上，请检查对方的系统防火墙是否允许该端口，以及服务是否在运行。"));
+        result.append(h("p", { class: "sub" }, T("如果仍然连不上，请检查对方的系统防火墙是否允许该端口，以及服务是否在运行。")));
       }
     } catch (e) {
       result.append(h("p", { class: "bad" }, e.message || String(e)));
@@ -764,10 +817,10 @@ function checker(net) {
   };
   return h("div", { class: "card" },
     h("div", { class: "grid" },
-      h("label", {}, "从", from),
-      h("label", {}, "访问", to),
-      h("label", {}, "使用", service.el)),
-    h("div", { class: "row" }, h("button", { type: "button", onclick: run }, "检查")),
+      h("label", {}, T("从"), from),
+      h("label", {}, T("访问"), to),
+      h("label", {}, T("使用"), service.el)),
+    h("div", { class: "row" }, h("button", { type: "button", onclick: run }, T("检查"))),
     result);
 }
 
@@ -779,63 +832,63 @@ function setPolicy(net, change) {
 }
 
 function renderSettings(net) {
-  const parts = [h("h2", {}, "局域网发现")];
+  const parts = [h("h2", {}, T("局域网发现"))];
   parts.push(h("div", { class: "choice" + (net.broadcast ? " active" : "") },
     h("div", {},
-      h("strong", {}, "让局域网发现跨地点工作"),
+      h("strong", {}, T("让局域网发现跨地点工作")),
       h("div", { class: "sub" },
-        "转发 mDNS 和 SSDP 报文，让投屏、打印机、共享文件夹等在不同地点的设备之间也能互相发现。会增加少量流量。")),
+        T("转发 mDNS 和 SSDP 报文，让投屏、打印机、共享文件夹等在不同地点的设备之间也能互相发现。会增加少量流量。"))),
     net.admin
       ? h("button", {
         class: net.broadcast ? "secondary" : "",
         onclick: () => setPolicy(net, { broadcast: !net.broadcast }).then(refresh, alertError),
-      }, net.broadcast ? "关闭" : "开启")
-      : h("span", { class: net.broadcast ? "ok" : "sub" }, net.broadcast ? "已开启" : "未开启")));
+      }, net.broadcast ? T("关闭") : T("开启"))
+      : h("span", { class: net.broadcast ? "ok" : "sub" }, net.broadcast ? T("已开启") : T("未开启"))));
   if (net.broadcast) {
     const ports = net.broadcast_ports.join(", ");
     parts.push(h("p", { class: "sub" },
-      ports ? `另外转发这些 UDP 端口的广播：${ports}。` : "局域网游戏等使用其他端口广播的软件，可在高级设置中添加。",
-      net.admin && h("button", { class: "link", onclick: () => editBroadcastPorts(net) }, "高级设置")));
+      ports ? T("另外转发这些 UDP 端口的广播：{0}。", ports) : T("局域网游戏等使用其他端口广播的软件，可在高级设置中添加。"),
+      net.admin && h("button", { class: "link", onclick: () => editBroadcastPorts(net) }, T("高级设置"))));
   }
 
   if (net.admin) {
-    parts.push(h("h2", {}, "邀请"));
+    parts.push(h("h2", {}, T("邀请")));
     const now = Date.now() / 1000;
     const invites = net.invites.filter((i) => i.expires > now);
-    parts.push(h("p", {}, invites.length ? `有 ${invites.length} 个邀请链接尚未使用。` : "没有尚未使用的邀请链接。"));
+    parts.push(h("p", {}, invites.length ? T("有 {0} 个邀请链接尚未使用。", invites.length) : T("没有尚未使用的邀请链接。")));
     if (invites.length) {
       parts.push(h("table", {}, h("tbody", {}, invites.map((i) => h("tr", {},
-        h("td", {}, i.preauthorized ? "预授权邀请" : "需批准的邀请",
-          i.contested && h("span", { class: "small bad" }, "被多台设备使用")),
-        h("td", { class: "sub" }, `${new Date(i.expires * 1000).toLocaleString()} 过期`),
+        h("td", {}, i.preauthorized ? T("预授权邀请") : T("需批准的邀请"),
+          i.contested && h("span", { class: "small bad" }, T("被多台设备使用"))),
+        h("td", { class: "sub" }, T("{0} 过期", new Date(i.expires * 1000).toLocaleString(lang === "en" ? "en" : "zh-CN"))),
         h("td", { class: "row end" }, h("button", {
           class: "link danger-text",
-          onclick: () => confirmDialog("作废邀请", "作废后，这个链接不能再用于加入。",
+          onclick: () => confirmDialog(T("作废邀请"), T("作废后，这个链接不能再用于加入。"),
             () => api({ cmd: "revoke-invite", network: net.id, invite: i.id })),
-        }, "作废")))))));
+        }, T("作废"))))))));
     }
   }
 
-  parts.push(h("h2", {}, "退出"));
+  parts.push(h("h2", {}, T("退出")));
   parts.push(h("div", { class: "row" }, h("button", {
     class: "danger",
-    onclick: () => confirmDialog("退出网络", `退出“${net.name}”？之后需要重新邀请才能加入。`,
+    onclick: () => confirmDialog(T("退出网络"), T("退出“{0}”？之后需要重新邀请才能加入。", net.name),
       () => api({ cmd: "leave", network: net.id })),
-  }, "退出网络")));
+  }, T("退出网络"))));
   return parts;
 }
 
 function editBroadcastPorts(net) {
-  const ports = h("input", { type: "text", value: net.broadcast_ports.join(", "), placeholder: "例如 4445, 27015" });
+  const ports = h("input", { type: "text", value: net.broadcast_ports.join(", "), placeholder: T("例如 4445, 27015") });
   openDialog(
-    h("h3", {}, "转发其他广播"),
-    h("p", {}, "一些局域网游戏和软件用 UDP 广播发现彼此。填写它们使用的端口，多个端口用逗号分隔。"),
-    h("label", {}, "UDP 端口", ports),
+    h("h3", {}, T("转发其他广播")),
+    h("p", {}, T("一些局域网游戏和软件用 UDP 广播发现彼此。填写它们使用的端口，多个端口用逗号分隔。")),
+    h("label", {}, T("UDP 端口"), ports),
     errorLine(),
-    buttons(cancelButton(), submit("保存", async () => {
+    buttons(cancelButton(), submit(T("保存"), async () => {
       const list = ports.value.split(/[,，\s]+/).filter(Boolean).map((p) => {
         const n = Number(p);
-        if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`端口 ${p} 无效`);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(T("端口 {0} 无效", p));
         return n;
       });
       await setPolicy(net, { broadcast_ports: list });
@@ -848,8 +901,8 @@ function editBroadcastPorts(net) {
 function addForward() {
   const nets = status.networks.filter((n) => n.members.some((m) => !m.me && m.name));
   if (!nets.length) {
-    openDialog(h("h3", {}, "端口转发"), h("p", {}, "需要先加入网络，并且网络中有其他设备。"),
-      buttons(h("button", { type: "button", onclick: closeDialog }, "好")));
+    openDialog(h("h3", {}, T("端口转发")), h("p", {}, T("需要先加入网络，并且网络中有其他设备。")),
+      buttons(h("button", { type: "button", onclick: closeDialog }, T("好"))));
     return;
   }
   const network = select(nets.map((n) => [n.id, n.name]), nets[0].id);
@@ -876,31 +929,31 @@ function addForward() {
   service.ports.addEventListener("input", suggest);
   suggest();
   openDialog(
-    h("h3", {}, "添加端口转发"),
-    h("p", { class: "sub" }, "把另一台设备上的服务映射到本机端口。不需要虚拟网卡，也不改动系统设置。"),
-    nets.length > 1 && h("label", {}, "网络", network),
-    h("label", {}, "设备", device),
-    h("label", {}, "服务", service.el),
-    h("label", {}, "本机端口", local),
+    h("h3", {}, T("添加端口转发")),
+    h("p", { class: "sub" }, T("把另一台设备上的服务映射到本机端口。不需要虚拟网卡，也不改动系统设置。")),
+    nets.length > 1 && h("label", {}, T("网络"), network),
+    h("label", {}, T("设备"), device),
+    h("label", {}, T("服务"), service.el),
+    h("label", {}, T("本机端口"), local),
     errorLine(),
-    buttons(cancelButton(), submit("添加", async () => {
+    buttons(cancelButton(), submit(T("添加"), async () => {
       const s = service.read();
       const port = Number((s.ports || "").split(",")[0]);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("请填写单个端口");
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(T("请填写单个端口"));
       const l = Number(local.value);
-      if (!Number.isInteger(l) || l < 1 || l > 65535) throw new Error("本机端口无效");
+      if (!Number.isInteger(l) || l < 1 || l > 65535) throw new Error(T("本机端口无效"));
       await api({ cmd: "forward-add", network: network.value, device: device.value, port, local: l, bind: null });
       const address = `127.0.0.1:${l}`;
       const key = s.service?.key;
-      const how = key === "rdp" ? `在“远程桌面连接”中输入 ${address}`
-        : key === "web" ? `在浏览器中打开 http://${address}`
-          : key === "ssh" ? `运行 ssh -p ${l} 用户名@127.0.0.1`
-            : `连接 ${address}`;
+      const how = key === "rdp" ? T("在“远程桌面连接”中输入 {0}", address)
+        : key === "web" ? T("在浏览器中打开 {0}", `http://${address}`)
+          : key === "ssh" ? T("运行 {0}", `ssh -p ${l} user@127.0.0.1`)
+            : T("连接 {0}", address);
       openDialog(
-        h("h3", {}, "已添加"),
-        h("p", {}, `${how}，即可访问“${device.selectedOptions[0].textContent}”的${s.service?.name || `端口 ${port}`}。`),
+        h("h3", {}, T("已添加")),
+        h("p", {}, T("{0}，即可访问“{1}”的{2}。", how, device.selectedOptions[0].textContent, s.service ? T(s.service.name) : T("端口 {0}", port))),
         h("p", { class: "mono" }, address),
-        buttons(copyButton(address, "复制地址"), h("button", { type: "button", onclick: closeDialog }, "完成")),
+        buttons(copyButton(address, T("复制地址")), h("button", { type: "button", onclick: closeDialog }, T("完成"))),
       );
       return false;
     })),
@@ -909,36 +962,36 @@ function addForward() {
 
 function forwardService(port) {
   const s = SERVICES.find((x) => x.protocol === "tcp" && x.ports === String(port));
-  return s ? s.name : `端口 ${port}`;
+  return s ? T(s.name) : T("端口 {0}", port);
 }
 
 function renderLocal() {
   const parts = [
     h("h1", {}, status.name),
-    h("p", { class: "sub" }, `指纹 ${status.fingerprint} · 版本 ${status.version}`),
+    h("p", { class: "sub" }, T("指纹 {0} · 版本 {1}", status.fingerprint, status.version)),
   ];
 
-  parts.push(h("h2", {}, "端口转发"));
+  parts.push(h("h2", {}, T("端口转发")));
   if (!status.forwards.length) {
-    parts.push(h("p", {}, "没有端口转发。可以把其他设备上的远程桌面、网页等服务映射到本机端口。"));
+    parts.push(h("p", {}, T("没有端口转发。可以把其他设备上的远程桌面、网页等服务映射到本机端口。")));
   } else {
     parts.push(h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "本机地址"), h("th", {}, "转发到"), h("th", {}, "状态"), h("th", {}))),
+      h("thead", {}, h("tr", {}, h("th", {}, T("本机地址")), h("th", {}, T("转发到")), h("th", {}, T("状态")), h("th", {}))),
       h("tbody", {}, status.forwards.map((f) => h("tr", {},
         h("td", { class: "mono" }, f.listen),
-        h("td", {}, `${f.device} 的${forwardService(f.port)}`, h("span", { class: "small" }, `网络“${f.network}”`)),
+        h("td", {}, T("{0} 的{1}", f.device, forwardService(f.port)), h("span", { class: "small" }, T("网络“{0}”", f.network))),
         h("td", {}, f.error
           ? h("span", { class: "bad" }, f.error,
-            f.error.includes("访问规则") && h("span", { class: "small" }, "请管理员在“访问控制”中放行"))
-          : h("span", { class: "ok" }, "正常")),
+            f.error.includes("访问规则") && h("span", { class: "small" }, T("请管理员在“访问控制”中放行")))
+          : h("span", { class: "ok" }, T("正常"))),
         h("td", { class: "row end" }, h("button", {
           class: "link danger-text",
-          onclick: () => confirmDialog("删除端口转发", `不再在 ${f.listen} 上转发？`,
+          onclick: () => confirmDialog(T("删除端口转发"), T("不再在 {0} 上转发？", f.listen),
             () => api({ cmd: "forward-remove", listen: f.listen })),
-        }, "删除")),
+        }, T("删除"))),
       )))));
   }
-  parts.push(h("div", { class: "row actions" }, h("button", { onclick: addForward }, "添加端口转发")));
+  parts.push(h("div", { class: "row actions" }, h("button", { onclick: addForward }, T("添加端口转发"))));
 
   parts.push(...renderShare());
   parts.push(...renderAssist());
@@ -946,17 +999,16 @@ function renderLocal() {
 }
 
 function renderShare() {
-  const parts = [h("h2", {}, "共享本机所在的局域网")];
+  const parts = [h("h2", {}, T("共享本机所在的局域网"))];
   if (!status.local.can_share) {
-    parts.push(h("p", {}, "目前只有 Linux 设备能共享所在的局域网。本机仍可访问其他设备共享的局域网。"));
+    parts.push(h("p", {}, T("目前只有 Linux 设备能共享所在的局域网。本机仍可访问其他设备共享的局域网。")));
     return parts;
   }
   parts.push(h("p", { class: "sub" },
-    "共享后，网络中的其他设备可以访问本机所在局域网中没有安装 OpenFarLink 的设备，例如打印机、摄像头。" +
-    "需要管理员批准，本机是管理员时直接生效。"));
+    T("共享后，网络中的其他设备可以访问本机所在局域网中没有安装 OpenFarLink 的设备，例如打印机、摄像头。需要管理员批准，本机是管理员时直接生效。")));
   const nets = status.networks.filter((n) => n.standing === "member");
   if (!nets.length) {
-    parts.push(h("p", {}, "需要先加入网络。"));
+    parts.push(h("p", {}, T("需要先加入网络。")));
     return parts;
   }
   parts.push(h("table", {}, h("tbody", {}, nets.map((n) => {
@@ -965,8 +1017,8 @@ function renderShare() {
       h("td", {}, n.name),
       h("td", {}, n.shared_subnets.length
         ? n.shared_subnets.map((s) => h("div", {}, h("span", { class: "mono" }, s), " ", me ? subnetState(me, s) : ""))
-        : h("span", { class: "sub" }, "未共享")),
-      h("td", { class: "row end" }, h("button", { class: "secondary", onclick: () => shareDialog(n) }, "设置")));
+        : h("span", { class: "sub" }, T("未共享"))),
+      h("td", { class: "row end" }, h("button", { class: "secondary", onclick: () => shareDialog(n) }, T("设置"))));
   }))));
   return parts;
 }
@@ -977,17 +1029,17 @@ function shareDialog(net) {
     const box = h("input", { type: "checkbox", checked: net.shared_subnets.includes(s) });
     return { s, box, el: h("label", { class: "check" }, box, h("span", { class: "mono" }, s)) };
   });
-  const extra = h("input", { type: "text", placeholder: "其他网段，例如 192.168.2.0/24，可留空" });
+  const extra = h("input", { type: "text", placeholder: T("其他网段，例如 192.168.2.0/24，可留空") });
   openDialog(
-    h("h3", {}, `在“${net.name}”中共享局域网`),
+    h("h3", {}, T("在“{0}”中共享局域网", net.name)),
     candidates.length
-      ? h("p", {}, "本机所在的网段：")
-      : h("p", { class: "sub" }, "没有检测到本机所在的局域网网段，可以手动填写。"),
+      ? h("p", {}, T("本机所在的网段："))
+      : h("p", { class: "sub" }, T("没有检测到本机所在的局域网网段，可以手动填写。")),
     boxes.map((b) => b.el),
-    h("label", {}, "其他网段", extra),
-    h("p", { class: "sub" }, "本机会为其他设备转发到这些网段的连接，并做地址转换，不需要改动路由器。全部取消勾选即停止共享。"),
+    h("label", {}, T("其他网段"), extra),
+    h("p", { class: "sub" }, T("本机会为其他设备转发到这些网段的连接，并做地址转换，不需要改动路由器。全部取消勾选即停止共享。")),
     errorLine(),
-    buttons(cancelButton(), submit("保存", async () => {
+    buttons(cancelButton(), submit(T("保存"), async () => {
       const list = boxes.filter((b) => b.box.checked).map((b) => b.s);
       list.push(...extra.value.split(/[,，\s]+/).filter(Boolean));
       await api({ cmd: "share", network: net.id, subnets: list });
@@ -1001,43 +1053,43 @@ function bytes(n) {
 
 function renderAssist() {
   const a = status.assist;
-  const parts = [h("h2", {}, "协助其他用户")];
+  const parts = [h("h2", {}, T("协助其他用户"))];
   let state;
-  if (!a.strangers_enabled) state = "已关闭";
-  else if (a.paused) state = `暂停：${a.paused}`;
-  else if (a.reachable === true) state = "进行中，本机能从公网访问";
-  else if (a.reachable === false) state = "未进行，本机不能从公网访问";
-  else state = "正在检测本机能否从公网访问";
+  if (!a.strangers_enabled) state = T("已关闭");
+  else if (a.paused) state = T("暂停：{0}", a.paused);
+  else if (a.reachable === true) state = T("进行中，本机能从公网访问");
+  else if (a.reachable === false) state = T("未进行，本机不能从公网访问");
+  else state = T("正在检测本机能否从公网访问");
   parts.push(h("p", {}, state));
   if (a.strangers_enabled && a.reachable) {
     const list = [
-      ["协调连接", `${a.strangers} 台设备，本月 ${bytes(a.month_bytes)}`],
-      ["转发", a.relay_strangers ? `${a.stranger_relays} 条通道，本月 ${bytes(a.relay_month_bytes)}` : "已关闭"],
+      [T("协调连接"), T("{0} 台设备，本月 {1}", a.strangers, bytes(a.month_bytes))],
+      [T("转发"), a.relay_strangers ? T("{0} 条通道，本月 {1}", a.stranger_relays, bytes(a.relay_month_bytes)) : T("已关闭")],
     ];
-    if (a.dht) list.push(["DHT", `路由表 ${a.dht[0]} 个节点，替他人保存 ${a.dht[1]} 条记录`]);
+    if (a.dht) list.push(["DHT", T("路由表 {0} 个节点，替他人保存 {1} 条记录", a.dht[0], a.dht[1])]);
     parts.push(facts(list));
   }
   parts.push(h("p", { class: "sub" },
-    "本机能从公网访问时，会帮助其他用户的设备互相找到对方，并在无法直连时转发加密的数据，本机看不到内容。"));
+    T("本机能从公网访问时，会帮助其他用户的设备互相找到对方，并在无法直连时转发加密的数据，本机看不到内容。")));
 
   const toggle = (key, on, title, text) => h("div", { class: "choice" + (on ? " active" : "") },
     h("div", {}, h("strong", {}, title), h("div", { class: "sub" }, text)),
-    h("button", { class: on ? "secondary" : "", onclick: () => setSetting(key, on ? "off" : "on") }, on ? "关闭" : "开启"));
-  parts.push(toggle("assist_strangers", a.strangers_enabled, "协助其他用户",
-    "帮助其他 OpenFarLink 用户的设备建立连接。关闭后本机不再出现在公共节点名单中。"));
+    h("button", { class: on ? "secondary" : "", onclick: () => setSetting(key, on ? "off" : "on") }, on ? T("关闭") : T("开启")));
+  parts.push(toggle("assist_strangers", a.strangers_enabled, T("协助其他用户"),
+    T("帮助其他 OpenFarLink 用户的设备建立连接。关闭后本机不再出现在公共节点名单中。")));
   if (a.strangers_enabled) {
-    parts.push(toggle("relay_strangers", a.relay_strangers, "为其他用户转发",
-      "对方无法直连时，经本机转发加密的数据。会占用本机的上传带宽。"));
+    parts.push(toggle("relay_strangers", a.relay_strangers, T("为其他用户转发"),
+      T("对方无法直连时，经本机转发加密的数据。会占用本机的上传带宽。")));
     if (a.relay_strangers) {
-      const limit = a.relay_monthly_mb ? `每月最多 ${bytes(a.relay_monthly_mb * 1e6)}` : "不限流量";
-      parts.push(h("p", { class: "sub" }, `转发流量：${limit}。`,
-        h("button", { class: "link", onclick: editRelayLimit }, "修改")));
+      const limit = a.relay_monthly_mb ? T("每月最多 {0}", bytes(a.relay_monthly_mb * 1e6)) : T("不限流量");
+      parts.push(h("p", { class: "sub" }, T("转发流量：{0}。", limit),
+        h("button", { class: "link", onclick: editRelayLimit }, T("修改"))));
     }
   }
-  parts.push(toggle("relay_members", a.relay_members, "为自己网络中的设备转发",
-    "同一网络中的其他设备无法直连时，可经本机中转。"));
+  parts.push(toggle("relay_members", a.relay_members, T("为自己网络中的设备转发"),
+    T("同一网络中的其他设备无法直连时，可经本机中转。")));
   parts.push(h("p", { class: "sub" }, tauri && navigator.userAgent.includes("Windows")
-    ? "修改这些设置时，Windows 会请求管理员确认。" : ""));
+    ? T("修改这些设置时，Windows 会请求管理员确认。") : ""));
   return parts;
 }
 
@@ -1048,7 +1100,7 @@ async function setSetting(key, value) {
     else await api({ cmd: "set", key, value });
     await refresh();
   } catch (e) {
-    if (String(e.message || e) !== "已取消") alertError(e);
+    if (String(e.message || e) !== "CANCELLED") alertError(e);
   }
 }
 
@@ -1056,13 +1108,13 @@ function editRelayLimit() {
   const a = status.assist;
   const gb = h("input", { type: "text", inputmode: "numeric", value: a.relay_monthly_mb ? String(a.relay_monthly_mb / 1000) : "" });
   openDialog(
-    h("h3", {}, "转发流量上限"),
-    h("label", {}, "每月最多转发（GB），留空表示不限", gb),
+    h("h3", {}, T("转发流量上限")),
+    h("label", {}, T("每月最多转发（GB），留空表示不限"), gb),
     errorLine(),
-    buttons(cancelButton(), submit("保存", async () => {
+    buttons(cancelButton(), submit(T("保存"), async () => {
       const v = gb.value.trim();
       const n = v ? Number(v) : 0;
-      if (!(n >= 0) || !Number.isFinite(n)) throw new Error("请填写数字");
+      if (!(n >= 0) || !Number.isFinite(n)) throw new Error(T("请填写数字"));
       const mb = String(Math.round(n * 1000));
       if (tauri) await tauri.core.invoke("set_setting", { key: "relay_monthly_mb", value: mb });
       else await api({ cmd: "set", key: "relay_monthly_mb", value: mb });
@@ -1075,7 +1127,7 @@ function render() {
   renderBanner();
   const content = $("content");
   if (!status) {
-    content.replaceChildren(h("div", { class: "empty" }, "正在连接后台服务……"));
+    content.replaceChildren(h("div", { class: "empty" }, T("正在连接后台服务……")));
     return;
   }
   if (view.page === "local") {
@@ -1085,8 +1137,8 @@ function render() {
   const net = status.networks.find((n) => n.id === view.net) || status.networks[0];
   if (!net) {
     content.replaceChildren(h("div", { class: "empty" },
-      h("p", {}, "本机尚未加入任何网络。"),
-      h("p", { class: "sub" }, "在第一台设备上创建网络，再从它邀请其他设备。")));
+      h("p", {}, T("本机尚未加入任何网络。")),
+      h("p", { class: "sub" }, T("在第一台设备上创建网络，再从它邀请其他设备。"))));
     return;
   }
   if (net.id !== view.net) view = { page: "network", net: net.id, tab: "devices", device: null };
@@ -1117,8 +1169,31 @@ async function refresh() {
   }
 }
 
+// 页面中固定的文字和语言切换
+function applyLang() {
+  document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+  $("create").textContent = T("创建网络");
+  $("join").textContent = T("加入网络");
+  $("lang").textContent = lang === "en" ? "中文" : "English";
+  if (tauri) tauri.core.invoke("set_lang", { lang }).catch(() => {});
+}
+
+function switchLang() {
+  lang = lang === "en" ? "zh" : "en";
+  try {
+    localStorage.setItem("ofl-lang", lang);
+  } catch {
+    // 无法保存时只在本次生效
+  }
+  checkerCache = null;
+  applyLang();
+  render();
+}
+
 $("create").addEventListener("click", createNetwork);
 $("join").addEventListener("click", joinNetwork);
+$("lang").addEventListener("click", switchLang);
+applyLang();
 refresh();
 setInterval(() => { if (!dialog.open) refresh(); }, REFRESH_MS);
 
@@ -1147,15 +1222,15 @@ function demo(request) {
       net.policy_version += 1;
       return { result: "done" };
     case "check": {
-      if (!net.default_deny) return { result: "check", allowed: true, reason: "网络设为全部互通，设备之间可以互相访问" };
+      if (!net.default_deny) return { result: "check", allowed: true, verdict: "open", reason: "" };
       const [f, t] = [find(request.from), find(request.to)];
       const sel = (k, m) => !k || k === m.id || k === `@${m.owner}`;
       const i = net.rules.findIndex((r) => sel(r.from_key, f) && sel(r.to_key, t)
         && (r.protocol === "any" || r.protocol === request.protocol)
         && (request.protocol === "icmp" || r.ports === "全部" || r.ports.split(",").includes(String(request.port))));
       return i < 0
-        ? { result: "check", allowed: false, reason: "网络设为按需开放，没有规则放行这项访问" }
-        : { result: "check", allowed: true, reason: `第 ${i + 1} 条规则放行` };
+        ? { result: "check", allowed: false, verdict: "denied", reason: "" }
+        : { result: "check", allowed: true, verdict: "rule", rule: i + 1, reason: "" };
     }
     case "update": {
       const m = find(request.device);
@@ -1205,10 +1280,10 @@ function demoStatus() {
   const members = [
     member("办公室电脑", "10.60.56.2", { me: true, admin: true, owner: "我" }),
     member("nas", "10.60.56.3", {
-      path: "直连 203.0.113.7:41641", rtt_ms: 8.4, subnets: ["192.168.1.0/24"], offered_subnets: ["192.168.1.0/24", "192.168.5.0/24"],
+      path: "直连 203.0.113.7:41641", route: { kind: "direct", detail: "203.0.113.7:41641" }, rtt_ms: 8.4, subnets: ["192.168.1.0/24"], offered_subnets: ["192.168.1.0/24", "192.168.5.0/24"],
     }),
-    member("笔记本", "10.60.56.4", { owner: "小王", path: "经节点 3f2a 转发", rtt_ms: 46.2 }),
-    member("旧电脑", "10.60.56.5", { owner: "小王", reason: "对方离线" }),
+    member("笔记本", "10.60.56.4", { owner: "小王", path: "经节点 3f2a 转发", route: { kind: "node", detail: "3f2a91c0" }, rtt_ms: 46.2 }),
+    member("旧电脑", "10.60.56.5", { owner: "小王", reason: "对方离线", reason_code: "PEER_NOT_FOUND" }),
   ];
   return {
     version: "0.1.0", device: "", name: "办公室电脑", fingerprint: "9f3e-21aa-07c4-b6d0",

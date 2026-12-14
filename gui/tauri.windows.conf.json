@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "OpenFarLink",
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../target/release/ofld.exe": "ofld.exe",
+      "../target/release/ofl.exe": "ofl.exe"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "windows/hooks.nsh",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}
