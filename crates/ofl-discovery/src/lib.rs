@@ -33,6 +33,10 @@ pub struct NodeInfo {
     pub addrs: Vec<String>,
     #[prost(uint64, tag = "3")]
     pub issued: u64,
+    /// 介绍人：本机在 NAT 之后、只按 IP 过滤，要先经介绍人通知，才能连入（设计文档 6.12）。
+    /// 这样的节点只做转发，不做驻留节点。
+    #[prost(message, optional, tag = "4")]
+    pub via: Option<NodeRef>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -46,7 +50,12 @@ struct Signed {
 impl NodeInfo {
     pub fn new(id: PublicKey, addrs: &[SocketAddr], now: u64) -> Self {
         let addrs = addrs.iter().take(MAX_ADDRS).map(ToString::to_string).collect();
-        Self { id: id.as_bytes().to_vec(), addrs, issued: now }
+        Self { id: id.as_bytes().to_vec(), addrs, issued: now, via: None }
+    }
+
+    /// 介绍人的公钥。
+    pub fn introducer(&self) -> Option<PublicKey> {
+        self.via.as_ref()?.key()
     }
 
     pub fn sign(&self, key: &SecretKey) -> Vec<u8> {
@@ -84,6 +93,8 @@ struct Entry {
     source: Option<PublicKey>,
     verified: bool,
     failures: u32,
+    /// 介绍人。有介绍人的节点只用于转发。
+    via: Option<NodeRef>,
 }
 
 /// 大致代表同一运营者的网段：IPv4 取前 16 位，IPv6 取前 32 位。
@@ -113,7 +124,15 @@ impl Directory {
                 }
                 return;
             }
-            let entry = Entry { addrs, issued: 0, raw: vec![], source: None, verified: false, failures: 0 };
+            let entry = Entry {
+                addrs,
+                issued: 0,
+                raw: vec![],
+                source: None,
+                verified: false,
+                failures: 0,
+                via: None,
+            };
             self.entries.insert(id, entry);
         }
     }
@@ -126,13 +145,17 @@ impl Directory {
     pub fn offer(&mut self, raw: &[u8], source: PublicKey, now: u64) -> bool {
         let Some((id, info)) = NodeInfo::open(raw, now) else { return false };
         let addrs = info.addrs();
+        let via = info.via.clone().filter(|v| v.key().is_some_and(|k| k != id) && !v.addrs.is_empty());
+        if info.via.is_some() && via.is_none() {
+            return false;
+        }
         if let Some(e) = self.entries.get_mut(&id) {
             if info.issued <= e.issued {
                 return false;
             }
             // 地址变了就要重新确认
-            e.verified &= e.addrs == addrs;
-            (e.addrs, e.issued, e.raw) = (addrs, info.issued, raw.to_vec());
+            e.verified &= e.addrs == addrs && e.via == via;
+            (e.addrs, e.issued, e.raw, e.via) = (addrs, info.issued, raw.to_vec(), via);
             return true;
         }
         let from_source = self.entries.values().filter(|e| e.source == Some(source)).count();
@@ -155,7 +178,7 @@ impl Directory {
             self.entries.remove(&old);
         }
         let (issued, raw, source) = (info.issued, raw.to_vec(), Some(source));
-        self.entries.insert(id, Entry { addrs, issued, raw, source, verified: false, failures: 0 });
+        self.entries.insert(id, Entry { addrs, issued, raw, source, verified: false, failures: 0, via });
         true
     }
 
@@ -192,8 +215,15 @@ impl Directory {
         }
         let from_source = self.entries.values().filter(|e| e.source == Some(source)).count();
         if from_source < MAX_PER_SOURCE && self.entries.len() < MAX_ENTRIES {
-            let entry =
-                Entry { addrs, issued: now, raw: vec![], source: Some(source), verified: false, failures: 0 };
+            let entry = Entry {
+                addrs,
+                issued: now,
+                raw: vec![],
+                source: Some(source),
+                verified: false,
+                failures: 0,
+                via: None,
+            };
             self.entries.insert(id, entry);
         }
     }
@@ -232,7 +262,7 @@ impl Directory {
         list
     }
 
-    /// 选出驻留节点。`current` 为已连接的节点，尽量保留，避免频繁更换。
+    /// 选出驻留节点。`current` 为已连接的节点，尽量保留，避免频繁更换。经介绍的节点不参与。
     ///
     /// 首选由 `rank` 决定，同网络成员据此能猜到彼此的驻留节点；其余分散在不同网段。
     pub fn choose(
@@ -242,7 +272,8 @@ impl Directory {
         exclude: &HashSet<PublicKey>,
         rank: impl Fn(&PublicKey) -> u64,
     ) -> Vec<NodeRef> {
-        let mut pool: Vec<_> = self.entries.iter().filter(|(id, _)| !exclude.contains(id)).collect();
+        let mut pool: Vec<_> =
+            self.entries.iter().filter(|(id, e)| !exclude.contains(id) && e.via.is_none()).collect();
         let mut out: Vec<(&PublicKey, &Entry)> = Vec::new();
         if count == 0 {
             return Vec::new();
@@ -267,6 +298,19 @@ impl Directory {
             }
         }
         out.into_iter().map(|(id, e)| node_ref(id, e)).collect()
+    }
+
+    /// 经介绍才能连入的节点的介绍人。
+    pub fn introducer(&self, id: &PublicKey) -> Option<NodeRef> {
+        self.entries.get(id)?.via.clone()
+    }
+
+    /// 经介绍的转发者，随机排列，失败较少的在前。
+    pub fn introduced(&self) -> Vec<NodeRef> {
+        let mut list: Vec<_> = self.entries.iter().filter(|(_, e)| e.via.is_some()).collect();
+        fastrand::shuffle(&mut list);
+        list.sort_by_key(|(_, e)| e.failures);
+        list.into_iter().map(|(id, e)| node_ref(id, e)).collect()
     }
 
     pub fn list(&self) -> Vec<(PublicKey, Vec<SocketAddr>, bool)> {
@@ -374,6 +418,28 @@ mod tests {
         }
         assert_eq!(d.list().len(), MAX_ENTRIES);
         assert_eq!(groups(&d), before + 20);
+    }
+
+    /// 经介绍的节点可以推荐和查询，但不会被选为驻留节点。
+    #[test]
+    fn introduced_nodes_only_relay() {
+        let mut d = Directory::default();
+        let (key, x) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut i = NodeInfo::new(key.public(), &[([1, 2, 3, 4], 7000).into()], NOW);
+        i.via = Some(NodeRef::new(x, vec!["5.6.7.8:27272".into()], String::new()));
+        assert!(d.offer(&i.sign(&key), x, NOW));
+        d.confirm(&key.public());
+        assert!(d.choose(3, &HashSet::new(), &HashSet::new(), |_| 0).is_empty());
+        assert_eq!(d.introducer(&key.public()).and_then(|v| v.key()), Some(x));
+        assert_eq!(d.introduced().len(), 1);
+        assert_eq!(d.recommend(NOW).len(), 1);
+        // 介绍人不能是自己，也必须有地址
+        let other = SecretKey::generate();
+        let mut bad = NodeInfo::new(other.public(), &[([1, 2, 3, 5], 7000).into()], NOW);
+        bad.via = Some(NodeRef::new(other.public(), vec!["5.6.7.8:1".into()], String::new()));
+        assert!(!d.offer(&bad.sign(&other), x, NOW));
+        bad.via = Some(NodeRef::new(x, vec![], String::new()));
+        assert!(!d.offer(&bad.sign(&other), x, NOW));
     }
 
     #[test]

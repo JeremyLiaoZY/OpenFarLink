@@ -111,7 +111,9 @@ impl Inner {
     /// 看到的是私有地址，会跳过检查。
     fn checkers(&self) -> Vec<Arc<Helper>> {
         let me = self.node_id();
-        let mut list: Vec<_> = self.helpers().into_iter().filter(|h| h.id != me).collect();
+        // 经介绍的转发者只为转发而连，不请它们检查
+        let mut list: Vec<_> =
+            self.helpers().into_iter().filter(|h| h.id != me && self.introducer(&h.id).is_none()).collect();
         list.sort_by_key(|h| h.is_member());
         list
     }
@@ -271,12 +273,20 @@ pub async fn run(inner: Arc<Inner>) {
         }
         let left = inner.config.publish_after.saturating_sub(since.elapsed());
         let willing = result == Some(true) && inner.serving_strangers();
-        if willing && left.is_zero() {
-            inner.publish().await;
+        // 经介绍才能连入的设备只做转发（设计文档 6.12）
+        let introducible = class == Some(Class::Introducible)
+            && inner.serving_strangers()
+            && inner.settings.borrow().relay_strangers;
+        if left.is_zero() {
+            if willing {
+                inner.publish().await;
+            } else if introducible {
+                inner.publish_introduced().await;
+            }
         }
         let mut wait = match result {
             None => RETRY,
-            Some(true) if willing && !left.is_zero() => left,
+            Some(_) if (willing || introducible) && !left.is_zero() => left,
             _ => INTERVAL,
         };
         // 没找到第三方回连，可能是当时愿意协助的设备还很少，较早重查

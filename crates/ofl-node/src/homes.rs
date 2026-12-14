@@ -19,7 +19,7 @@ const MAX_NODES: usize = 8;
 const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// 临时连接的保留时间。
-const GUEST_KEEP: Duration = Duration::from_secs(300);
+pub(crate) const GUEST_KEEP: Duration = Duration::from_secs(300);
 const CHECK: Duration = Duration::from_secs(30);
 
 /// 合并同一节点的不同写法，保留带口令的。

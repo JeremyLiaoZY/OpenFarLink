@@ -826,6 +826,29 @@ def stranger_relay(bins):
         assert lab.status("p0")["assist"]["stranger_relays"] == 1, "应计入为陌生人转发"
 
 
+def introduced_relay(bins):
+    """经介绍的转发者：r 在只按 IP 过滤的 NAT 之后，经公共节点介绍后为两台对称 NAT 之后的设备转发。"""
+    public = {"p0": Host("203.0.113.10")}
+    devices = {"a": home(1, "varying"), "b": home(2, "varying"), "r": home(3, filtering="address")}
+    settings = {n: {"assist_strangers": True, "assist_notified": True} for n in devices}
+    # 公共节点不转发，只能靠 r
+    settings["p0"] = {"relay_strangers": False}
+    quick = ["--publish-after", "0"]
+    with Lab(bins, public=public, settings=settings, args={"p0": quick, "r": quick}, **devices) as lab:
+        seed = lab.node("p0", password="")
+        for n in devices:
+            lab.ofl(n, "set", "seeds", seed)
+        lab.until("r 被收录", 90, lambda: lab.status("r")["assist"]["class"] == "introducible"
+                  and "已收录本机为经它介绍的转发者" in lab.log("r"))
+        lab.until("a、b 得知 r", 90, lambda: all(lab.status(n)["assist"]["known_nodes"] >= 2 for n in "ab"))
+        lab.create("a")
+        lab.join("a", "b")
+        print(f"  转发用时 {lab.wait('a', 'b', '经节点', 60):.1f} 秒")
+        lab.expect_ping("a", "b")
+        assert lab.status("r")["assist"]["stranger_relays"] == 1, "应由 r 转发"
+        assert lab.status("p0")["assist"]["stranger_relays"] == 0, "公共节点不应转发"
+
+
 def reach_classes(bins):
     """按 NAT 的映射和过滤方式判断本机能否被连入，第三方回连由愿意协助的普通设备完成。"""
     public = {"p0": Host("203.0.113.10")}
@@ -1060,6 +1083,7 @@ def idle_mapping(bins):
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay, reach_classes,
+    introduced_relay,
     callback_retry,
     switch_network, sleeping,
     small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}

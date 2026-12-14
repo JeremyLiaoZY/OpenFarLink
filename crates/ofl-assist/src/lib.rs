@@ -22,9 +22,9 @@ use ofl_identity::{PublicKey, SecretKey, random};
 use ofl_proto::{
     ALPN_NODE, DATAGRAM_RELAY_IN, DATAGRAM_RELAY_OUT,
     message::{
-        self, Announced, CallBack, Event, IntroduceFailed, Introduced, MAX_MAILBOXES, MAX_PAYLOAD,
-        MAX_TOKENS, Mail, Nodes, Registered, RelayReady, RelayRefused, Request, ThirdParty, array, event,
-        request,
+        self, Announced, CallBack, Event, IntroduceFailed, Introduced, KnockFrom, Knocked, MAX_MAILBOXES,
+        MAX_PAYLOAD, MAX_TOKENS, Mail, Nodes, Registered, RelayReady, RelayRefused, Request, ThirdParty,
+        array, event, request,
     },
     probe::{self, Kind, Probe, ProbeKey, SessionId},
 };
@@ -109,6 +109,7 @@ struct Client {
     mailboxes: HashSet<Address>,
     requests: Bucket,
     announces: Bucket,
+    knocks: Bucket,
     /// 愿意替本机回连其他设备。
     callback: bool,
 }
@@ -164,6 +165,8 @@ struct State {
     /// 等待中的第三方回连：编号、回连者和结果。
     /// 结果为 `None` 表示对方不适合。
     callbacks: HashMap<u64, (ClientId, oneshot::Sender<Option<bool>>)>,
+    /// 经本机介绍的节点（设计文档 6.12），以及它们当前的连接。
+    introduced: HashMap<PublicKey, ClientId>,
 }
 
 /// 对外显示的运行情况，只有汇总数量。
@@ -180,6 +183,8 @@ pub struct Stats {
 }
 
 pub struct Assist {
+    /// 本机作为节点的公钥。
+    node: PublicKey,
     transport: Transport,
     directory: Arc<Mutex<Directory>>,
     /// 第二个观测端口。0 表示没有。
@@ -200,6 +205,13 @@ struct Served<'a> {
 impl Drop for Served<'_> {
     fn drop(&mut self) {
         let mut s = self.assist.state.lock().unwrap();
+        // 经本机介绍的节点断开后无法再被介绍，不再推荐给他人
+        let gone: Vec<PublicKey> =
+            s.introduced.iter().filter(|(_, c)| **c == self.id).map(|(k, _)| *k).collect();
+        if !gone.is_empty() {
+            let mut d = self.assist.directory.lock().unwrap();
+            gone.iter().for_each(|k| d.remove(k));
+        }
         s.remove_client(self.id);
         s.observers.remove(&self.session);
         s.pending.retain(|_, p| p.conn.stable_id() != self.conn.stable_id());
@@ -232,6 +244,7 @@ fn is_public(ip: IpAddr) -> bool {
 
 impl Assist {
     pub fn new(
+        node: PublicKey,
         transport: Transport,
         directory: Arc<Mutex<Directory>>,
         observe_port: u16,
@@ -251,8 +264,10 @@ impl Assist {
             channels: HashMap::new(),
             usage,
             callbacks: HashMap::new(),
+            introduced: HashMap::new(),
         };
         Arc::new(Self {
+            node,
             transport,
             directory,
             observe_port,
@@ -450,6 +465,7 @@ impl Assist {
             mailboxes: HashSet::new(),
             requests: Bucket::new(20.0, 100.0, now),
             announces: Bucket::new(1.0 / 60.0, 3.0, now),
+            knocks: Bucket::new(1.0, 10.0, now),
             callback: register.callback,
         };
         s.clients.insert(id, client);
@@ -541,6 +557,19 @@ impl Assist {
                     tokio::spawn(self.clone().check(id, observed, m, allow_private));
                 }
             }
+            request::Kind::Knock(m) => {
+                let node = PublicKey::from_slice(&m.node);
+                let allowed = s.clients.get_mut(&id).is_some_and(|c| c.knocks.take(1.0, now));
+                let target = node.and_then(|n| s.introduced.get(&n)).copied().filter(|_| allowed);
+                // 只通知对方本机看到的请求者地址，不能借此让对方向任意地址发包
+                let ok = match (target, observed) {
+                    (Some(t), Some(addr)) if t != id => {
+                        s.notify(t, event::Kind::KnockFrom(KnockFrom { addr: addr.to_string() }))
+                    }
+                    _ => false,
+                };
+                s.notify(id, event::Kind::Knocked(Knocked { node: m.node, ok }));
+            }
             request::Kind::ListNodes(_) => {
                 let infos = self.directory.lock().unwrap().recommend(now_unix());
                 s.notify(id, event::Kind::Nodes(Nodes { infos }));
@@ -572,10 +601,21 @@ impl Assist {
         };
         let reachable = call_back(&self.transport, target, node).await;
         if reachable && m.publish {
-            let mut d = self.directory.lock().unwrap();
-            // 来源记为节点自己：它已由本机亲自确认
-            d.offer(&m.info, node, now_unix());
-            d.confirm(&node);
+            // 经介绍的节点只能写本机为介绍人，且须保持与本机的连接，本机才能通知它
+            let via = NodeInfo::open(&m.info, now_unix()).and_then(|(_, i)| i.via.map(|v| v.key()));
+            let accepted = match via {
+                None => true,
+                Some(v) => v == Some(self.node),
+            };
+            if accepted {
+                if via.is_some() {
+                    self.state.lock().unwrap().introduced.insert(node, id);
+                }
+                let mut d = self.directory.lock().unwrap();
+                // 来源记为节点自己：它已由本机亲自确认
+                d.offer(&m.info, node, now_unix());
+                d.confirm(&node);
+            }
         }
         let (third_party, third_party_ip) = match m.third_party {
             true => self.third_party(id, target, &m.info).await,
@@ -714,6 +754,7 @@ pub fn callback_target(m: &CallBack, allow_private: bool) -> Option<(PublicKey, 
 impl State {
     fn remove_client(&mut self, id: ClientId) {
         self.set_tokens(id, &[]);
+        self.introduced.retain(|_, c| *c != id);
         // 回连者断开时，请求者会等到超时
         self.callbacks.retain(|_, (c, _)| *c != id);
         self.clients.remove(&id);

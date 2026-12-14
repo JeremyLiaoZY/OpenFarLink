@@ -77,6 +77,9 @@ pub struct RelayOffer {
     /// 提出方到转发者的往返时间（毫秒），供对方按两端延迟之和选择。0 表示未知。
     #[prost(uint32, tag = "4")]
     pub rtt_ms: u32,
+    /// 转发者在 NAT 之后时，经此介绍人通知它后才能连入（设计文档 6.12）。
+    #[prost(message, optional, tag = "5")]
+    pub introducer: Option<NodeRef>,
 }
 
 #[derive(Clone, PartialEq, Message)]

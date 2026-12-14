@@ -172,10 +172,18 @@ impl Inner {
                 false => mode == RelayMode::Any,
             };
             let Some(id) = via.key().filter(|_| allowed && offer.ticket.len() == 16) else { continue };
+            // 在 NAT 之后的转发者，连接前要先经介绍人通知它
+            let limit = match offer.introducer.clone().filter(|_| !offer.member) {
+                Some(introducer) => {
+                    self.learn_introducer(id, introducer);
+                    Duration::from_secs(8)
+                }
+                None => Duration::from_secs(3),
+            };
             let helper = match self.helper(&id) {
                 Some(h) => Some(h),
                 // 本机没有驻留在该节点，临时连接
-                None if !offer.member => self.guest(via, Duration::from_secs(3)).await,
+                None if !offer.member => self.guest(via, limit).await,
                 None => None,
             };
             if let Some(h) = helper.filter(|h| h.relay && h.is_member() == offer.member) {
@@ -188,6 +196,9 @@ impl Inner {
     /// 本机可用的转发方案：同网络设备优先，其次是节点。
     pub fn relay_offers(&self, peer: &PublicKey) -> Vec<RelayOffer> {
         let mode = self.relay_mode(peer);
+        if mode == RelayMode::Any {
+            self.keep_introduced_relay();
+        }
         let mut helpers: Vec<_> = self
             .helpers()
             .into_iter()
@@ -201,6 +212,7 @@ impl Inner {
             via: Some(h.node.clone().unwrap_or_else(|| NodeRef::new(h.id, Vec::new(), String::new()))),
             member: h.is_member(),
             rtt_ms: rtt_ms(h),
+            introducer: if h.is_member() { None } else { self.introducer(&h.id) },
         };
         helpers.iter().take(MAX_RELAYS).map(offer).collect()
     }

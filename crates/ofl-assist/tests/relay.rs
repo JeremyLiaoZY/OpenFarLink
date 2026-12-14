@@ -30,7 +30,7 @@ async fn server(config: Config) -> Server {
         Transport::bind(&["127.0.0.1:0".parse().unwrap()], &[(ALPN_NODE, &key)]).unwrap();
     let addr = transport.mux.socket_addr(0).unwrap();
     let directory = Arc::new(Mutex::new(Directory::default()));
-    let assist = Assist::new(transport.clone(), directory, 0, config, Usage::default());
+    let assist = Assist::new(key.public(), transport.clone(), directory, 0, config, Usage::default());
     let serving = assist.clone();
     tokio::spawn(async move {
         // 让探测通道保持打开

@@ -8,6 +8,7 @@ mod dht;
 mod environment;
 mod helper;
 mod homes;
+mod introduce;
 mod join;
 mod lan;
 pub mod network;
@@ -190,6 +191,10 @@ pub(crate) struct Inner {
     reach: Mutex<announce::Reach>,
     /// 最近替他人回连的时间，用于限制次数。
     callbacks: Mutex<std::collections::VecDeque<Instant>>,
+    /// 最近应介绍向他人发放行包的时间，用于限制次数。
+    knocks: Mutex<std::collections::VecDeque<Instant>>,
+    /// 从对方的转发方案中得知的介绍人（设计文档 6.12）。
+    introducers: Mutex<HashMap<PublicKey, NodeRef>>,
     /// 网络环境每次变化时加一。
     env: watch::Sender<u64>,
     /// 同时只运行一个端口碰撞，避免触发路由器限制。
@@ -436,7 +441,14 @@ impl Node {
             bytes: cache.usage_bytes,
             relay: cache.usage_relay,
         };
-        let assist = Assist::new(transport.clone(), directory.clone(), observe_port, assist_config, usage);
+        let assist = Assist::new(
+            config.node.public(),
+            transport.clone(),
+            directory.clone(),
+            observe_port,
+            assist_config,
+            usage,
+        );
         tracing::info!(
             "设备 {:?} 已启动，节点 ID {}，UDP 端口 {port} 和 {observe_port}",
             config.device.public(),
@@ -474,6 +486,8 @@ impl Node {
             reachable: watch::Sender::new(None),
             reach: Mutex::default(),
             callbacks: Mutex::default(),
+            knocks: Mutex::default(),
+            introducers: Mutex::default(),
             env: watch::Sender::new(0),
             collision: Arc::new(Semaphore::new(1)),
             postponed: Mutex::default(),

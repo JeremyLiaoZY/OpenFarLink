@@ -20,8 +20,8 @@ use ofl_proto::{
     ALPN_NODE,
     control::{StreamKind, StreamOpen},
     message::{
-        self, Announce, Announced, CallBackDone, Event, Introduce, ListNodes, Mail, MailWatch, Register,
-        RelayOpen, Request, array, event, request,
+        self, Announce, Announced, CallBackDone, Event, Introduce, Knock, ListNodes, Mail, MailWatch,
+        Register, RelayOpen, Request, array, event, request,
     },
     probe::{Kind, Probe, ProbeKey, SessionId},
 };
@@ -36,6 +36,7 @@ const OBSERVE_TRIES: u64 = 4;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 包含第三方回连的等待时间。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(50);
+const KNOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// 定期更新标识和观测到的地址。
 const REFRESH: Duration = Duration::from_secs(60);
 /// 每隔多少轮索取一次节点名单。已知节点较少时每轮都索取。
@@ -70,6 +71,7 @@ pub struct Helper {
     observer: Option<Observer>,
     pub observed: Mutex<Vec<Observation>>,
     announced: Mutex<Option<oneshot::Sender<Announced>>>,
+    knocks: Mutex<HashMap<PublicKey, oneshot::Sender<bool>>>,
     /// 需要重新登记时加一。
     refresh: watch::Sender<u64>,
 }
@@ -128,6 +130,16 @@ impl Helper {
         *self.announced.lock().unwrap() = Some(tx);
         self.request(request::Kind::Announce(Announce { info, publish, third_party }));
         tokio::time::timeout(CHECK_TIMEOUT, rx).await.ok()?.ok()
+    }
+
+    /// 请本节点通知经它介绍的 `node`：本机要连入（设计文档 6.12）。返回是否已通知。
+    pub async fn knock(&self, node: PublicKey) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.knocks.lock().unwrap().insert(node, tx);
+        self.request(request::Kind::Knock(Knock { node: node.as_bytes().to_vec() }));
+        let result = tokio::time::timeout(KNOCK_TIMEOUT, rx).await;
+        self.knocks.lock().unwrap().remove(&node);
+        matches!(result, Ok(Ok(true)))
     }
 
     /// 告诉协助者替它回连的结果。`None` 表示本机不适合，没有回连。
@@ -209,6 +221,13 @@ impl Helper {
                 }
             }
             event::Kind::CallBack(m) => inner.on_callback(self.clone(), m),
+            event::Kind::KnockFrom(m) => inner.on_knock(&m.addr),
+            event::Kind::Knocked(m) => {
+                let node = PublicKey::from_slice(&m.node);
+                if let Some(tx) = node.and_then(|n| self.knocks.lock().unwrap().remove(&n)) {
+                    let _ = tx.send(m.ok);
+                }
+            }
             event::Kind::Nodes(m) => {
                 let mut d = inner.directory.lock().unwrap();
                 let added = m.infos.iter().take(ofl_discovery::MAX_RECOMMENDED);
@@ -255,6 +274,13 @@ impl Drop for Active<'_> {
 /// 连接独立节点并使用其协助，直到断开。
 pub async fn run_node(inner: &Arc<Inner>, node: &NodeRef) -> anyhow::Result<()> {
     let id = node.key().context("节点 ID 无效")?;
+    // 在 NAT 之后的转发者，先经介绍人通知它放行本机
+    if let Some(via) = inner.introducer(&id)
+        && let Err(e) = inner.knock(&via, id).await
+    {
+        inner.directory.lock().unwrap().fail(&id);
+        return Err(e);
+    }
     let conn = connect(inner, id, &node.addrs).await;
     {
         let mut d = inner.directory.lock().unwrap();
@@ -399,6 +425,7 @@ async fn run(
         observer,
         observed: Mutex::new(observed.into_iter().collect()),
         announced: Mutex::default(),
+        knocks: Mutex::default(),
         refresh: watch::Sender::new(0),
     });
     let _active = Active { inner, helper: helper.clone() };

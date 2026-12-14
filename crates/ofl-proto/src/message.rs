@@ -31,7 +31,7 @@ pub fn encode(msg: &impl Message) -> Vec<u8> {
 /// 设备发给协助者。
 #[derive(Clone, PartialEq, Message)]
 pub struct Request {
-    #[prost(oneof = "request::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "request::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub kind: Option<request::Kind>,
 }
 
@@ -54,13 +54,15 @@ pub mod request {
         ListNodes(super::ListNodes),
         #[prost(message, tag = "8")]
         CallBackDone(super::CallBackDone),
+        #[prost(message, tag = "9")]
+        Knock(super::Knock),
     }
 }
 
 /// 协助者发给设备。
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub kind: Option<event::Kind>,
 }
 
@@ -85,6 +87,10 @@ pub mod event {
         Nodes(super::Nodes),
         #[prost(message, tag = "9")]
         CallBack(super::CallBack),
+        #[prost(message, tag = "10")]
+        KnockFrom(super::KnockFrom),
+        #[prost(message, tag = "11")]
+        Knocked(super::Knocked),
     }
 }
 
@@ -265,6 +271,29 @@ pub struct CallBackDone {
     /// 协助者据此改请其他设备。
     #[prost(bool, tag = "3")]
     pub declined: bool,
+}
+
+/// 请介绍人通知经它介绍的节点：本机要连入（设计文档 6.12）。
+#[derive(Clone, PartialEq, Message)]
+pub struct Knock {
+    #[prost(bytes = "vec", tag = "1")]
+    pub node: Vec<u8>,
+}
+
+/// 介绍人通知被介绍的节点：`addr` 处的设备要连入，请先向它的 IP 发一个包。
+#[derive(Clone, PartialEq, Message)]
+pub struct KnockFrom {
+    #[prost(string, tag = "1")]
+    pub addr: String,
+}
+
+/// 介绍人回复请求者。`ok` 为假表示该节点不在本机这里。
+#[derive(Clone, PartialEq, Message)]
+pub struct Knocked {
+    #[prost(bytes = "vec", tag = "1")]
+    pub node: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
