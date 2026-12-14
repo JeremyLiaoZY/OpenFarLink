@@ -31,7 +31,7 @@ async function invoke(command, args) {
 
 async function api(request) {
   const reply = await invoke("call", { request });
-  if (reply.result === "error") throw new Error(reply.message);
+  if (reply.result === "error") throw new Error(TB(reply.message));
   return reply;
 }
 
@@ -58,6 +58,37 @@ const $ = (id) => document.getElementById(id);
 function T(zh, ...args) {
   const text = lang === "en" && Object.hasOwn(EN, zh) ? EN[zh] : zh;
   return text.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
+}
+
+// 后台返回的文字：先整句查找，再按带参数的模板匹配，参数本身也可能是后台文字，逐层翻译。
+// 多层错误以“: ”连接，分段翻译。都对不上时显示原文
+let patterns = null;
+
+function TB(text) {
+  if (lang !== "en" || !text) return text;
+  return translateBackend(String(text), 0);
+}
+
+function translateBackend(text, depth) {
+  if (Object.hasOwn(EN, text)) return EN[text];
+  if (depth > 4) return text;
+  patterns ??= Object.entries(EN).filter(([k]) => /\{\d+\}/.test(k)).map(([k, v]) => {
+    const parts = k.split(/\{\d+\}/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const order = [...k.matchAll(/\{(\d+)\}/g)].map((m) => Number(m[1]));
+    return [new RegExp("^" + parts.join("([\\s\\S]*?)") + "$"), order, v, parts.join("").length];
+  }).sort((x, y) => y[3] - x[3]);
+  for (const [re, order, en] of patterns) {
+    const m = text.match(re);
+    if (!m) continue;
+    const args = [];
+    order.forEach((n, i) => { args[n] = translateBackend(m[i + 1], depth + 1); });
+    return en.replace(/\{(\d+)\}/g, (_, i) => args[i]);
+  }
+  const cut = text.indexOf(": ");
+  if (cut > 0) {
+    return translateBackend(text.slice(0, cut), depth + 1) + ": " + translateBackend(text.slice(cut + 2), depth + 1);
+  }
+  return text;
 }
 
 function select(options, value) {
@@ -482,7 +513,7 @@ const REASONS = {
 
 function reasonText(m) {
   const text = m.reason_code && REASONS[m.reason_code];
-  return text ? T(text) : m.reason;
+  return text ? T(text) : TB(m.reason);
 }
 
 // 访问检查的结论
@@ -493,7 +524,7 @@ function checkText(r) {
     inactive: "其中一台设备目前不是正式成员（可能已过期或被暂停）",
     rule: "第 {0} 条规则放行",
   }[r.verdict];
-  return text ? T(text, r.rule) : r.reason;
+  return text ? T(text, r.rule) : TB(r.reason);
 }
 
 function go(change) {
@@ -525,7 +556,7 @@ function renderSidebar() {
   $("networks").replaceChildren(...items);
   const joins = status ? status.joins : [];
   $("joins").replaceChildren(...joins.map((j) => h("div", { class: "notice" + (j.error ? " error" : "") },
-    j.error ? T("加入“{0}”失败：{1}", j.name, j.error) : T("正在等待“{0}”的管理员批准", j.name),
+    j.error ? T("加入“{0}”失败：{1}", j.name, TB(j.error)) : T("正在等待“{0}”的管理员批准", j.name),
     h("button", {
       class: "link",
       onclick: () => api({ cmd: "cancel-join", network: j.network }).then(refresh, alertError),
@@ -537,10 +568,10 @@ function renderBanner() {
   const items = [];
   if (lastError) items.push(h("div", { class: "notice error" }, lastError));
   if (status) {
-    for (const n of status.notices) items.push(h("div", { class: "notice" }, n));
+    for (const n of status.notices) items.push(h("div", { class: "notice" }, TB(n)));
     if (status.assist.notice_needed) {
       items.push(h("div", { class: "notice" },
-        T("本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时转发两台设备之间端到端加密的数据。本机无法查看这些数据，也不会成为他人上网的出口。转发默认不限流量，本机的公网地址会出现在公共节点名单中。可在“本机”页中调整。"),
+        T("本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时转发两台设备之间端到端加密的数据；本机在路由器后面、但经介绍后能被连入时，只做转发。本机无法查看这些数据，也不会成为他人上网的出口，但能看到两端的 IP 地址。转发默认不限流量，本机的公网地址会出现在公共节点名单中。可在“本机”页中调整。"),
         h("button", {
           class: "link",
           onclick: () => api({ cmd: "acknowledge" }).then(refresh, alertError),
@@ -981,7 +1012,7 @@ function renderLocal() {
         h("td", { class: "mono" }, f.listen),
         h("td", {}, T("{0} 的{1}", f.device, forwardService(f.port)), h("span", { class: "small" }, T("网络“{0}”", f.network))),
         h("td", {}, f.error
-          ? h("span", { class: "bad" }, f.error,
+          ? h("span", { class: "bad" }, TB(f.error),
             f.error.includes("访问规则") && h("span", { class: "small" }, T("请管理员在“访问控制”中放行")))
           : h("span", { class: "ok" }, T("正常"))),
         h("td", { class: "row end" }, h("button", {
@@ -1056,16 +1087,17 @@ function renderAssist() {
   const parts = [h("h2", {}, T("协助其他用户"))];
   let state;
   if (!a.strangers_enabled) state = T("已关闭");
-  else if (a.paused) state = T("暂停：{0}", a.paused);
+  else if (a.paused) state = T("暂停：{0}", TB(a.paused));
   else if (a.reachable === true) state = T("进行中，本机能从公网访问");
-  else if (a.class === "introducible") state = T("未进行，本机在路由器后面，但经介绍后容易连入");
-  else if (a.reachable === false) state = T("未进行，本机不能从公网访问");
+  else if (a.class === "introducible" && a.relay_strangers) state = T("进行中，本机在路由器后面，经介绍后为其他用户转发");
+  else if (a.class === "introducible") state = T("未进行，本机在路由器后面，只能经介绍后转发，而为其他用户转发已关闭");
+  else if (a.reachable === false) state = T("未进行，其他设备无法连入本机");
   else state = T("正在检测本机能否从公网访问");
   parts.push(h("p", {}, state));
   if (a.ipv6 != null) {
     parts.push(h("p", { class: "sub" }, a.ipv6 ? T("本机的 IPv6 地址可以从公网连入。") : T("本机的 IPv6 地址不能从公网连入。")));
   }
-  if (a.strangers_enabled && a.reachable) {
+  if (a.strangers_enabled && (a.reachable || a.class === "introducible")) {
     const list = [
       [T("协调连接"), T("{0} 台设备，本月 {1}", a.strangers, bytes(a.month_bytes))],
       [T("转发"), a.relay_strangers ? T("{0} 条通道，本月 {1}", a.stranger_relays, bytes(a.relay_month_bytes)) : T("已关闭")],
@@ -1074,7 +1106,7 @@ function renderAssist() {
     parts.push(facts(list));
   }
   parts.push(h("p", { class: "sub" },
-    T("本机能从公网访问时，会帮助其他用户的设备互相找到对方，并在无法直连时转发加密的数据，本机看不到内容。")));
+    T("本机能从公网访问时，会帮助其他用户的设备互相找到对方，并在无法直连时转发加密的数据；在路由器后面、经介绍后能被连入时只做转发。本机看不到内容，但能看到两端的 IP 地址。")));
 
   const toggle = (key, on, title, text) => h("div", { class: "choice" + (on ? " active" : "") },
     h("div", {}, h("strong", {}, title), h("div", { class: "sub" }, text)),

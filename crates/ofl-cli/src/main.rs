@@ -521,8 +521,8 @@ fn notify_assist(client: &Client) -> anyhow::Result<()> {
     println!(
         "\n── 关于互助 ──\n\
          本机能从公网访问时，会帮助其他 OpenFarLink 用户的设备互相找到对方，并在对方无法直连时\n\
-         为其转发；你的设备也以同样方式得到他人的帮助。\n\
-           · 转发的是两台设备之间端到端加密的数据，本机无法查看，也不会成为他人上网的出口\n\
+         为其转发；本机在路由器后面、但经介绍后能被连入时，只做转发。你的设备也以同样方式得到他人的帮助。\n\
+           · 转发的是两台设备之间端到端加密的数据，本机无法查看，也不会成为他人上网的出口，但能看到两端的 IP\n\
            · 协调最多占用 1 Mbps、每月 1 GB；转发默认不限流量，可用 ofl set relay-monthly-mb 等设置上限\n\
            · 本机的公网 IP 和端口会出现在公共节点名单中\n\
          只关闭转发：ofl set relay-strangers off；全部关闭：ofl set assist-strangers off"
@@ -710,8 +710,8 @@ fn print_status(s: &Status) {
     let reachable = match (a.class.as_str(), a.reachable) {
         ("open", _) => "可以",
         ("unverified", _) => "可以（未经第三方确认）",
-        ("introducible", _) => "经介绍后可以连入",
-        ("closed", _) => "只能主动向外连接",
+        ("introducible", _) => "在路由器后面，经介绍后可以连入，只为他人转发",
+        ("closed", _) => "只能主动向外连接，无法协助他人",
         (_, None) => "尚未检查",
         (_, Some(true)) => "可以",
         (_, Some(false)) => "不可以",
