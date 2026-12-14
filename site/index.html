@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenFarLink：把你在各地的设备连成一个局域网</title>
+  <meta name="description" content="OpenFarLink 是面向个人设备的对等虚拟局域网：不需要账号，也不需要自己搭服务器。A peer-to-peer virtual LAN for personal devices: no accounts, no servers to run.">
+  <meta property="og:title" content="OpenFarLink">
+  <meta property="og:description" content="把你在各地的设备连成一个局域网。不需要账号，也不需要自己搭服务器。">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    // 尽早决定语言，避免先显示另一种语言再切换
+    (function () {
+      var lang = "zh";
+      try { lang = localStorage.getItem("ofl-lang") || lang; } catch (e) {}
+      if (lang !== "zh" && lang !== "en") lang = "zh";
+      document.documentElement.dataset.lang = lang;
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    })();
+  </script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <a class="brand" href="#">
+        <svg viewBox="0 0 26 26" aria-hidden="true">
+          <circle cx="5" cy="19" r="3.5" fill="none" stroke="#15233f" stroke-width="2"/>
+          <circle cx="21" cy="19" r="3.5" fill="none" stroke="#15233f" stroke-width="2"/>
+          <rect x="10" y="2" width="6" height="6" fill="#15233f" transform="rotate(45 13 5)"/>
+          <path d="M8.5 19h9" stroke="#1e8a5a" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M6.5 15.5 11 8M19.5 15.5 15 8" stroke="#8a97a6" stroke-width="1.6" stroke-dasharray="1.5 2.5" stroke-linecap="round"/>
+        </svg>
+        OpenFarLink
+      </a>
+      <nav class="nav" aria-label="页面导航">
+        <a href="#features"><span lang="zh">功能</span><span lang="en">Features</span></a>
+        <a href="#compare"><span lang="zh">比较</span><span lang="en">Compare</span></a>
+        <a href="#how"><span lang="zh">原理</span><span lang="en">How it works</span></a>
+        <a href="#start"><span lang="zh">开始使用</span><span lang="en">Get started</span></a>
+        <a href="https://github.com/ksamwang/OpenFarLink">GitHub</a>
+      </nav>
+      <button class="lang" type="button" id="lang"><span lang="zh">English</span><span lang="en">中文</span></button>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="wrap">
+        <div>
+          <h1 lang="zh">把你在各地的设备，<br>连成一个局域网</h1>
+          <h1 lang="en">Your devices, wherever they are, on one private LAN</h1>
+          <p lang="zh">家里的 NAS、公司的电脑、出差带的笔记本、老家的树莓派，装上 OpenFarLink 后就像插在同一台路由器上：用名字互相访问，远程桌面、文件共享、SSH 都和在家里一样。不需要注册账号，也不需要自己搭服务器。</p>
+          <p lang="en">The NAS at home, the desktop at the office, the laptop you travel with, the Raspberry Pi at your parents' place: with OpenFarLink they behave as if plugged into the same router. Reach them by name; remote desktop, file sharing and SSH just work. No account to register, no server to run.</p>
+          <div class="actions">
+            <a class="button primary" href="#start"><span lang="zh">开始使用</span><span lang="en">Get started</span></a>
+            <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink"><span lang="zh">在 GitHub 上查看</span><span lang="en">View on GitHub</span></a>
+          </div>
+        </div>
+
+        <figure style="margin:0">
+          <svg class="map animate" viewBox="0 0 580 400" role="img" aria-labelledby="map-title">
+            <title id="map-title">四台位于不同地点的设备：先经公共节点协调，三对打通直连，一对经节点转发。Four devices in different places coordinate through a public node; three pairs connect directly and one pair is relayed.</title>
+            <!-- 协调 -->
+            <line class="coord coord-fade" style="--i:0" x1="100" y1="180" x2="280" y2="64"/>
+            <line class="coord coord-fade" style="--i:1" x1="460" y1="170" x2="280" y2="64"/>
+            <line class="coord coord-fade" style="--i:2" x1="130" y1="330" x2="280" y2="64"/>
+            <line class="coord coord-fade" style="--i:3" x1="440" y1="320" x2="280" y2="64"/>
+            <!-- 直连 -->
+            <line class="direct" style="--i:0;--len:362" x1="100" y1="180" x2="460" y2="170"/>
+            <line class="direct" style="--i:1;--len:154" x1="100" y1="180" x2="130" y2="330"/>
+            <line class="direct" style="--i:2;--len:152" x1="460" y1="170" x2="440" y2="320"/>
+            <!-- 转发：两端都在对称 NAT 之后 -->
+            <path class="relay" d="M130 330 L280 64 L440 320"/>
+            <!-- 公共节点 -->
+            <rect class="node" x="268" y="52" width="24" height="24" transform="rotate(45 280 64)"/>
+            <text x="280" y="30" text-anchor="middle"><tspan lang="zh">公共节点</tspan><tspan lang="en">Public node</tspan></text>
+            <!-- 设备，虚线框代表各自的路由器 -->
+            <rect class="nat" x="70" y="152" width="60" height="56" rx="8"/>
+            <circle class="device" cx="100" cy="180" r="12"/>
+            <text x="94" y="234" text-anchor="end"><tspan lang="zh">家里的 NAS</tspan><tspan lang="en">NAS at home</tspan></text>
+            <rect class="nat" x="430" y="142" width="60" height="56" rx="8"/>
+            <circle class="device" cx="460" cy="170" r="12"/>
+            <text x="468" y="224" text-anchor="start"><tspan lang="zh">公司的电脑</tspan><tspan lang="en">Office desktop</tspan></text>
+            <rect class="nat" x="100" y="302" width="60" height="56" rx="8"/>
+            <circle class="device" cx="130" cy="330" r="12"/>
+            <text x="130" y="380" text-anchor="middle"><tspan lang="zh">出差的笔记本</tspan><tspan lang="en">Laptop on the road</tspan></text>
+            <rect class="nat" x="410" y="292" width="60" height="56" rx="8"/>
+            <circle class="device" cx="440" cy="320" r="12"/>
+            <text x="440" y="370" text-anchor="middle"><tspan lang="zh">老家的树莓派</tspan><tspan lang="en">Pi at your parents'</tspan></text>
+          </svg>
+          <ul class="legend">
+            <li><svg viewBox="0 0 34 8" aria-hidden="true"><line x1="2" y1="4" x2="32" y2="4" class="coord"/></svg><span lang="zh">经节点协调</span><span lang="en">Coordination via a node</span></li>
+            <li><svg viewBox="0 0 34 8" aria-hidden="true"><line x1="2" y1="4" x2="32" y2="4" class="direct"/></svg><span lang="zh">打洞后直连</span><span lang="en">Direct, after hole punching</span></li>
+            <li><svg viewBox="0 0 34 8" aria-hidden="true"><line x1="2" y1="4" x2="32" y2="4" class="relay"/></svg><span lang="zh">无法直连时经节点转发</span><span lang="en">Relayed when no direct path exists</span></li>
+            <li><svg viewBox="0 0 34 8" aria-hidden="true"><rect x="2" y="1" width="30" height="6" rx="2" class="nat"/></svg><span lang="zh">各自的路由器（NAT）</span><span lang="en">Each site's router (NAT)</span></li>
+          </ul>
+        </figure>
+      </div>
+    </div>
+
+    <div class="notice">
+      <div class="wrap">
+        <p lang="zh"><strong>早期开发中。</strong>Windows 和 Linux 版本已可使用，但尚未经过安全审计，协议和数据格式还可能变化，请暂时不要用于重要场合。</p>
+        <p lang="en"><strong>Early development.</strong> Windows and Linux builds work, but the code has not been security-audited and the protocol may still change. Do not rely on it for anything important yet.</p>
+      </div>
+    </div>
+
+    <section class="block" id="features">
+      <div class="wrap">
+        <h2 lang="zh">能做什么</h2>
+        <h2 lang="en">What it does</h2>
+        <p class="lead" lang="zh">每台设备得到一个固定的虚拟 IP 和名字。日常用的程序不需要任何改动。</p>
+        <p class="lead" lang="en">Every device gets a fixed virtual IP and a name. The programs you already use need no changes.</p>
+        <ul class="features">
+          <li>
+            <h3 lang="zh">优先直连</h3><h3 lang="en">Direct connections first</h3>
+            <p lang="zh">穿过各自的 NAT 直接通信。对很多对称 NAT 也能用端口预测和端口碰撞打通，并会使用路由器的端口映射和 IPv6。</p>
+            <p lang="en">Devices punch through NAT, including many symmetric NATs via port prediction and port collision, and use router port mapping and IPv6 when available.</p>
+          </li>
+          <li>
+            <h3 lang="zh">转发者看不到内容</h3><h3 lang="en">Relays see only ciphertext</h3>
+            <p lang="zh">无法直连时，由你自己的设备或志愿者的公共节点转发端到端加密的 QUIC 包。</p>
+            <p lang="en">When no direct path exists, your own devices or volunteer public nodes forward end-to-end encrypted QUIC packets.</p>
+          </li>
+          <li>
+            <h3 lang="zh">用名字访问</h3><h3 lang="en">Names, not addresses</h3>
+            <p lang="zh"><code>ssh nas.home.ofl.internal</code> 在每台成员上都能用。只接管 <code>.ofl.internal</code>，不影响原有的 DNS。</p>
+            <p lang="en"><code>ssh nas.home.ofl.internal</code> works on every member. Only <code>.ofl.internal</code> is handled; your other DNS is untouched.</p>
+          </li>
+          <li>
+            <h3 lang="zh">访问控制</h3><h3 lang="en">Access control</h3>
+            <p lang="zh">默认允许或默认拒绝，按设备、归属标签、协议和端口设定规则，由接收方执行。</p>
+            <p lang="en">Default-allow or default-deny, with rules by device, owner tag, protocol and port, enforced by the receiving device.</p>
+          </li>
+          <li>
+            <h3 lang="zh">访问整个家庭局域网</h3><h3 lang="en">Reach a whole home LAN</h3>
+            <p lang="zh">经一台成员设备访问它所在局域网中的打印机、摄像头，这些设备不需要安装任何东西。</p>
+            <p lang="en">Reach printers and cameras on a member's LAN through that member, with nothing installed on them.</p>
+          </li>
+          <li>
+            <h3 lang="zh">端口转发</h3><h3 lang="en">Port forwarding</h3>
+            <p lang="zh">不改网卡设置，把本机端口映射到远端设备的端口。</p>
+            <p lang="en">Map a local port to a port on a remote device without changing network settings.</p>
+          </li>
+          <li>
+            <h3 lang="zh">跨地点的局域网发现</h3><h3 lang="en">LAN discovery across sites</h3>
+            <p lang="zh">可选择转发 mDNS、SSDP 和指定端口的广播，让投屏和打印机发现跨地点工作。</p>
+            <p lang="en">Optionally forward mDNS, SSDP and chosen broadcasts, so casting and printer discovery work between locations.</p>
+          </li>
+          <li>
+            <h3 lang="zh">多个互相隔离的网络</h3><h3 lang="en">Several isolated networks</h3>
+            <p lang="zh">一台设备可以同时加入家庭和工作两个网络，两者互相看不到。</p>
+            <p lang="en">One device can join a family network and a work network that cannot see each other.</p>
+          </li>
+          <li>
+            <h3 lang="zh">桌面程序和命令行</h3><h3 lang="en">Desktop app and CLI</h3>
+            <p lang="zh">托盘程序支持中文和英文；命令行 <code>ofl</code> 可以完成全部操作。</p>
+            <p lang="en">A tray app in English and Chinese, and the <code>ofl</code> command line for everything.</p>
+          </li>
+          <li>
+            <h3 lang="zh">说明原因</h3><h3 lang="en">Explains failures</h3>
+            <p lang="zh">使用转发或连接失败时，告诉你原因和解决办法，例如“双方都在对称 NAT 之后”。</p>
+            <p lang="en">When traffic is relayed or a connection fails, it tells you why, for example "both sides are behind symmetric NAT", and what would help.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="block" id="compare">
+      <div class="wrap">
+        <h2 lang="zh">与其他项目的比较</h2>
+        <h2 lang="en">How it compares</h2>
+        <p class="lead" lang="zh">现有的好工具大多要你二选一：用服务商的协调服务并注册账号，或者自己维护一台有公网 IP 的服务器。OpenFarLink 让所有设备地位相同，能从公网访问的设备帮助其他设备；谁属于你的网络，由你自己的管理员设备签名决定。</p>
+        <p class="lead" lang="en">Most good tools ask you to choose: use a vendor's coordination service with an account, or maintain your own server with a public IP. In OpenFarLink every device is equal, reachable devices help the rest, and membership is decided by signatures from your own admin devices.</p>
+        <div class="table">
+          <table class="compare">
+            <thead>
+              <tr>
+                <th scope="col"></th>
+                <th scope="col"><span lang="zh">账号</span><span lang="en">Account</span></th>
+                <th scope="col"><span lang="zh">由谁协调</span><span lang="en">Who coordinates</span></th>
+                <th scope="col"><span lang="zh">不自建服务器能否使用</span><span lang="en">Usable without your own server</span></th>
+                <th scope="col"><span lang="zh">谁决定成员</span><span lang="en">Who decides membership</span></th>
+                <th scope="col"><span lang="zh">数据面</span><span lang="en">Data plane</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="ours">
+                <th scope="row">OpenFarLink</th>
+                <td><span lang="zh">不需要</span><span lang="en">None</span></td>
+                <td><span lang="zh">任何可达的设备：内置种子节点、志愿者公共节点、DHT，或你自己的节点</span><span lang="en">Any reachable device: built-in seeds, volunteer public nodes, a DHT, or your own nodes</span></td>
+                <td><span lang="zh">能</span><span lang="en">Yes</span></td>
+                <td><span lang="zh">你的管理员设备签发成员证书，密钥不离开设备</span><span lang="en">Your admin devices sign member certificates; keys never leave devices</span></td>
+                <td><span lang="zh">QUIC，UDP 不通时改走同一端口的 TCP</span><span lang="en">QUIC, with TCP fallback on the same port</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://tailscale.com">Tailscale</a></th>
+                <td><span lang="zh">需要（经身份提供商登录）</span><span lang="en">Required (identity provider login)</span></td>
+                <td><span lang="zh">Tailscale 托管的协调服务器（不开源）</span><span lang="en">Tailscale's hosted coordination server (proprietary)</span></td>
+                <td><span lang="zh">能</span><span lang="en">Yes</span></td>
+                <td><span lang="zh">tailnet 的管理控制台</span><span lang="en">Your tailnet's admin console</span></td>
+                <td>WireGuard</td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://github.com/juanfont/headscale">Headscale</a></th>
+                <td><span lang="zh">不需要（自建）</span><span lang="en">None (self-hosted)</span></td>
+                <td><span lang="zh">你的 Headscale 服务器</span><span lang="en">Your Headscale server</span></td>
+                <td><span lang="zh">不能</span><span lang="en">No</span></td>
+                <td><span lang="zh">你的 Headscale 服务器</span><span lang="en">Your Headscale server</span></td>
+                <td><span lang="zh">WireGuard（使用 Tailscale 客户端）</span><span lang="en">WireGuard (Tailscale clients)</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://www.zerotier.com">ZeroTier</a></th>
+                <td><span lang="zh">使用托管控制器时需要</span><span lang="en">Required for the hosted controller</span></td>
+                <td><span lang="zh">ZeroTier 的根服务器，加上托管或自建的网络控制器</span><span lang="en">ZeroTier's root servers, plus a hosted or self-hosted controller</span></td>
+                <td><span lang="zh">能</span><span lang="en">Yes</span></td>
+                <td><span lang="zh">网络控制器</span><span lang="en">The network controller</span></td>
+                <td><span lang="zh">自有协议，模拟以太网（二层）</span><span lang="en">Own protocol, emulated Ethernet (layer 2)</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://netbird.io">NetBird</a></th>
+                <td><span lang="zh">使用云服务时需要</span><span lang="en">Required for the cloud service</span></td>
+                <td><span lang="zh">NetBird 云服务，或自建的管理、信令和中继服务</span><span lang="en">NetBird cloud, or your own management, signal and relay services</span></td>
+                <td><span lang="zh">能</span><span lang="en">Yes</span></td>
+                <td><span lang="zh">管理服务</span><span lang="en">The management service</span></td>
+                <td>WireGuard</td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://github.com/slackhq/nebula">Nebula</a></th>
+                <td><span lang="zh">不需要</span><span lang="en">None</span></td>
+                <td><span lang="zh">你运行的 lighthouse</span><span lang="en">Lighthouses you run</span></td>
+                <td><span lang="zh">不能：需要一台公网 IP 固定的主机</span><span lang="en">No: needs a host with a stable public IP</span></td>
+                <td><span lang="zh">你的证书颁发机构</span><span lang="en">Your certificate authority</span></td>
+                <td><span lang="zh">基于 Noise 的自有协议</span><span lang="en">Own Noise-based protocol</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><a href="https://github.com/EasyTier/EasyTier">EasyTier</a></th>
+                <td><span lang="zh">不需要</span><span lang="en">None</span></td>
+                <td><span lang="zh">设备之间互相协调，也可使用社区共享节点</span><span lang="en">Peers, optionally community shared nodes</span></td>
+                <td><span lang="zh">能</span><span lang="en">Yes</span></td>
+                <td><span lang="zh">任何知道网络名和密码的人</span><span lang="en">Anyone who knows the network name and secret</span></td>
+                <td><span lang="zh">自有隧道，基于 TCP、UDP、WSS 或 WireGuard</span><span lang="en">Own tunnels over TCP, UDP, WSS or WireGuard</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note" lang="zh">根据各项目截至 2026 年 12 月的公开文档整理。各项目都在变化，欢迎<a href="https://github.com/ksamwang/OpenFarLink/issues">指正</a>。</p>
+        <p class="note" lang="en">Based on each project's public documentation as of December 2026. Projects change; <a href="https://github.com/ksamwang/OpenFarLink/issues">corrections are welcome</a>.</p>
+
+        <div class="columns">
+          <div>
+            <h3 lang="zh">真正不同的地方</h3>
+            <h3 lang="en">What is actually different</h3>
+            <ul lang="zh">
+              <li><strong>既不要账号，也不要服务器。</strong>内置种子节点和志愿者公共节点，装上即可使用；也可以只用自己的节点。</li>
+              <li><strong>基础设施没有特权。</strong>协调和转发的节点不能把设备加入你的网络，看不到数据，也认不出你：设备只登记每天更换、只有成员能算出的匿名标识。与 EasyTier 的共享网络密码不同，这里每台设备有自己的密钥，加入要管理员核对指纹后批准。</li>
+              <li><strong>志愿者网络随用户增长。</strong>能从公网访问的设备自动成为公共节点（首次启动时告知，可一键关闭）；NAT 之后的部分设备经介绍后也能转发；节点多了以后经 DHT 寻址。</li>
+              <li><strong>全程 QUIC。</strong>一对设备只有一条连接，承载所有业务；UDP 被封锁时改经同一端口的 TCP。</li>
+            </ul>
+            <ul lang="en">
+              <li><strong>Neither an account nor a server.</strong> Built-in seed nodes and volunteer public nodes work out of the box; using only your own nodes works too.</li>
+              <li><strong>Infrastructure has no authority.</strong> Nodes that coordinate or relay cannot add devices to your network, read your traffic, or recognise you: devices register only anonymous identifiers that change daily and only members can compute. Unlike EasyTier's shared network secret, each device has its own key and joins only after an admin checks its fingerprint.</li>
+              <li><strong>A volunteer network that grows with its users.</strong> Reachable devices become public nodes (with notice and a one-click opt-out); some devices behind NAT relay after an introduction; a DHT takes over discovery as nodes multiply.</li>
+              <li><strong>QUIC end to end.</strong> One connection per device pair carries everything; where UDP is blocked, it runs over TCP on the same port.</li>
+            </ul>
+          </div>
+          <div>
+            <h3 lang="zh">这些情况下，选别的项目更合适</h3>
+            <h3 lang="en">When something else fits better</h3>
+            <ul lang="zh">
+              <li><strong>现在就需要 macOS、iOS 或 Android。</strong>Tailscale、ZeroTier、NetBird 和 EasyTier 都有；OpenFarLink 目前只支持 Windows 和 Linux。</li>
+              <li><strong>需要成熟产品和企业功能</strong>，如商业支持、单点登录、审计日志：选 Tailscale 或 NetBird。</li>
+              <li><strong>需要二层网络</strong>（以太网帧、非 IP 协议）：选 ZeroTier。</li>
+              <li><strong>完全不想经过他人的节点</strong>，且已有自己的基础设施：Headscale 和 Nebula 更久经考验。</li>
+            </ul>
+            <ul lang="en">
+              <li><strong>You need macOS, iOS or Android today.</strong> Tailscale, ZeroTier, NetBird and EasyTier have them; OpenFarLink runs on Windows and Linux only for now.</li>
+              <li><strong>You need a mature product with business features</strong> such as support, SSO or audit logs: choose Tailscale or NetBird.</li>
+              <li><strong>You need layer 2</strong> (Ethernet frames, non-IP protocols): choose ZeroTier.</li>
+              <li><strong>You never want anyone else's nodes involved</strong> and already run infrastructure: Headscale and Nebula are far more proven.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="how">
+      <div class="wrap">
+        <h2 lang="zh">工作原理</h2>
+        <h2 lang="en">How it works</h2>
+        <p class="lead" lang="zh">两台设备之间的数据，按以下顺序选择路径，前一种不可用时才用后一种。</p>
+        <p class="lead" lang="en">Traffic between two devices takes the first of these paths that works.</p>
+        <ol class="paths">
+          <li style="--c: var(--direct)">
+            <h3 lang="zh">直连</h3><h3 lang="en">Direct</h3>
+            <p lang="zh">双方同时探测对方的候选地址，穿过各自的 NAT。</p>
+            <p lang="en">Both sides probe each other's candidate addresses at the same time and punch through their NATs.</p>
+          </li>
+          <li style="--c: var(--relay)">
+            <h3 lang="zh">经自己的设备转发</h3><h3 lang="en">Via your own device</h3>
+            <p lang="zh">由设备主人开启转发的成员设备代为转发。</p>
+            <p lang="en">A member device whose owner has turned on relaying forwards the traffic.</p>
+          </li>
+          <li style="--c: var(--relay)">
+            <h3 lang="zh">经公共节点转发</h3><h3 lang="en">Via a public node</h3>
+            <p lang="zh">双方出示相同的随机票据，节点只在这两方之间转发，不能被当作开放代理。</p>
+            <p lang="en">Both sides present the same random ticket; the node forwards only between them and cannot be used as an open proxy.</p>
+          </li>
+          <li style="--c: var(--relay)">
+            <h3 lang="zh">经介绍的家庭设备转发</h3><h3 lang="en">Via an introduced home device</h3>
+            <p lang="zh">只按 IP 过滤的 NAT 之后的设备，经公共节点介绍后也能承担转发。</p>
+            <p lang="en">A device behind an address-restricted NAT can relay once a public node introduces it.</p>
+          </li>
+        </ol>
+        <div class="prose">
+          <p lang="zh"><strong>找到对方。</strong>每台设备与两三个协助节点保持连接，在上面只登记匿名标识 <code>HMAC(寻址密钥, 设备公钥 ‖ 日期)</code>。双方依次经共同的协助节点、签名的驻留记录、对已知节点的哈希排序，最后经自建的 DHT 找到对方。</p>
+          <p lang="en"><strong>Finding each other.</strong> Each device stays connected to two or three helper nodes and registers there only under anonymous identifiers, <code>HMAC(addressing key, device key ‖ date)</code>. Peers find each other via shared helpers, signed presence records, a hash ranking over known nodes, and finally a self-built DHT.</p>
+          <p lang="zh"><strong>选择转发者。</strong>双方交换能用的转发者及往返时间，选两端延迟之和最小的。公共节点可以只为本地区的设备转发。</p>
+          <p lang="en"><strong>Choosing a relay.</strong> Both sides exchange usable relays with their round-trip times and pick the lowest combined latency. Public nodes can restrict relaying to a region.</p>
+          <p lang="zh"><strong>判断谁能帮忙。</strong>节点从新端口回连，另一台普通设备从本机从未联系过的 IP 回连。两项都通过的成为公共节点，只通过第一项的经介绍后承担转发。</p>
+          <p lang="en"><strong>Deciding who can help.</strong> A node calls the device back from a new port, and an ordinary device calls it back from an IP it has never contacted. Devices that pass both become public nodes; those passing only the first relay after an introduction.</p>
+          <p lang="zh">完整的设计和理由见<a href="https://github.com/ksamwang/OpenFarLink/blob/main/docs/DESIGN.md">设计文档</a>。</p>
+          <p lang="en">The full design and its reasoning are in the <a href="https://github.com/ksamwang/OpenFarLink/blob/main/docs/DESIGN.md">design document</a> (in Chinese).</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="security">
+      <div class="wrap">
+        <h2 lang="zh">谁能看到什么</h2>
+        <h2 lang="en">Who can see what</h2>
+        <p class="lead" lang="zh">只使用标准密码学：TLS 1.3（经 QUIC）、Ed25519、HPKE、HMAC-SHA256。设备密钥在本地生成，永不离开设备；没有网页后台，也没有可以被钓鱼的密码。</p>
+        <p class="lead" lang="en">Only standard cryptography: TLS 1.3 (via QUIC), Ed25519, HPKE, HMAC-SHA256. Device keys are generated locally and never leave the device; there is no web console and no password to phish.</p>
+        <div class="table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col"><span lang="zh">角色</span><span lang="en">Party</span></th>
+                <th scope="col"><span lang="zh">能做到</span><span lang="en">Can</span></th>
+                <th scope="col"><span lang="zh">做不到</span><span lang="en">Cannot</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row"><span lang="zh">为你协调的公共节点</span><span lang="en">A public node coordinating for you</span></th>
+                <td><span lang="zh">看到你的 IP、在线时间，以及哪些设备之间建立了连接</span><span lang="en">See your IP, when you are online, and which devices connect to each other</span></td>
+                <td><span lang="zh">看到数据内容、得知设备名或网络成员、把设备加入你的网络</span><span lang="en">Read traffic, learn device names or membership, add devices to your network</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><span lang="zh">转发者</span><span lang="en">A relay</span></th>
+                <td><span lang="zh">看到双方 IP 和流量大小，丢弃或延迟数据包</span><span lang="en">See both IPs and traffic volume; drop or delay packets</span></td>
+                <td><span lang="zh">看到或篡改内容，冒充任何一方</span><span lang="en">Read or modify traffic; impersonate either side</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><span lang="zh">泄露的邀请链接</span><span lang="en">A leaked invite</span></th>
+                <td><span lang="zh">申请加入</span><span lang="en">Request to join</span></td>
+                <td><span lang="zh">不经管理员核对指纹、批准就加入</span><span lang="en">Join without an admin checking the fingerprint and approving</span></td>
+              </tr>
+              <tr>
+                <th scope="row"><span lang="zh">失窃的管理员设备</span><span lang="en">A stolen admin device</span></th>
+                <td><span lang="zh">在被撤销前增减普通成员</span><span lang="en">Add and remove ordinary members until revoked</span></td>
+                <td><span lang="zh">任命或撤销管理员：只有离线保存的恢复短语能做到</span><span lang="en">Appoint or revoke admins: only the offline recovery phrase can</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note" lang="zh">在意公共节点能看到的信息时，可以为网络禁用公共节点，只用自己的节点。</p>
+        <p class="note" lang="en">If metadata visible to public nodes concerns you, turn off public nodes for your network and use only your own.</p>
+      </div>
+    </section>
+
+    <section class="block" id="start">
+      <div class="wrap">
+        <h2 lang="zh">开始使用</h2>
+        <h2 lang="en">Get started</h2>
+        <p class="lead" lang="zh">目前需要从源码构建；协议稳定后会发布预编译版本。Windows 可以按 <a href="https://github.com/ksamwang/OpenFarLink/blob/main/gui/README.md">gui/README.md</a> 打包安装程序，它会一并安装后台服务、命令行和桌面程序。</p>
+        <p class="lead" lang="en">For now, build from source; prebuilt releases will follow once the protocol stabilises. On Windows you can build an installer as described in <a href="https://github.com/ksamwang/OpenFarLink/blob/main/gui/README.md">gui/README.md</a>; it installs the service, the command line and the desktop app.</p>
+        <ol class="steps">
+          <li>
+            <h3 lang="zh">构建</h3><h3 lang="en">Build</h3>
+            <p lang="zh">需要 Rust 1.91 以上和 C 编译器。</p>
+            <p lang="en">Requires Rust 1.91 or later and a C compiler.</p>
+            <pre><code>cargo build --release -p ofl-daemon -p ofl-cli</code></pre>
+          </li>
+          <li>
+            <h3 lang="zh">在每台设备上安装后台服务</h3><h3 lang="en">Install the service on each device</h3>
+            <p lang="zh">以管理员或 root 身份运行。</p>
+            <p lang="en">Run as administrator or root.</p>
+            <pre><code>ofld install</code></pre>
+          </li>
+          <li>
+            <h3 lang="zh">在第一台设备上创建网络</h3><h3 lang="en">Create a network on the first device</h3>
+            <pre><code>ofl create home
+ofl invite</code></pre>
+          </li>
+          <li>
+            <h3 lang="zh">加入并批准</h3><h3 lang="en">Join and approve</h3>
+            <p lang="zh">在新设备上用邀请链接加入，再回到第一台设备，核对两边指纹一致后批准。</p>
+            <p lang="en">Join from the new device with the invite link, then approve it on the first device after checking the fingerprints match.</p>
+            <pre><code lang="zh">ofl join "&lt;邀请链接&gt;"   <span class="comment"># 在新设备上</span>
+ofl approve &lt;指纹&gt;      <span class="comment"># 在第一台设备上</span></code><code lang="en">ofl join "&lt;invite link&gt;"     <span class="comment"># on the new device</span>
+ofl approve &lt;fingerprint&gt;    <span class="comment"># on the first device</span></code></pre>
+          </li>
+          <li>
+            <h3 lang="zh">查看连接情况</h3><h3 lang="en">Check the connections</h3>
+            <p lang="zh">显示每台设备的虚拟 IP、名字，以及是直连还是经谁转发。</p>
+            <p lang="en">Shows each device's virtual IP, name, and whether it is direct or relayed through whom.</p>
+            <pre><code>ofl status</code></pre>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="block" id="node">
+      <div class="wrap">
+        <h2 lang="zh">运行公共节点</h2>
+        <h2 lang="en">Run a public node</h2>
+        <div class="prose">
+          <p lang="zh">有公网 IP 的机器可以帮助所有人的设备连接，也包括你自己的。可以限制每月转发的流量和单个会话的带宽，也可以只为本地区的设备转发。项目方在洛杉矶、香港、浙江义乌和杭州运行了四个种子节点，运行公共节点的人越多，这张网就越快、越可靠。</p>
+          <p lang="en">A machine with a public IP can help everyone's devices connect, yours included. You can cap monthly relay traffic and per-session bandwidth, or relay only within a region. The project runs four seed nodes in Los Angeles, Hong Kong, Yiwu and Hangzhou; the more public nodes there are, the faster and more resilient the network becomes.</p>
+        </div>
+        <pre><code>sudo ofld install --public-only</code></pre>
+        <p class="note" lang="zh">在防火墙中放行以下端口。也可以用 <a href="https://github.com/ksamwang/OpenFarLink/blob/main/docker/Dockerfile">Docker</a> 运行，建议使用主机网络。</p>
+        <p class="note" lang="en">Allow these ports through the firewall. A <a href="https://github.com/ksamwang/OpenFarLink/blob/main/docker/Dockerfile">Docker image</a> is also available; host networking is recommended.</p>
+        <ul class="ports">
+          <li>UDP 27272</li>
+          <li>UDP 27273</li>
+          <li>TCP 27272</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap">
+      <span>OpenFarLink</span>
+      <a href="https://github.com/ksamwang/OpenFarLink">GitHub</a>
+      <a href="https://github.com/ksamwang/OpenFarLink/blob/main/docs/DESIGN.md"><span lang="zh">设计文档</span><span lang="en">Design document</span></a>
+      <a href="https://github.com/ksamwang/OpenFarLink/blob/main/docs/TESTING.md"><span lang="zh">测试指南</span><span lang="en">Testing guide</span></a>
+      <a href="https://github.com/ksamwang/OpenFarLink/issues"><span lang="zh">问题与讨论</span><span lang="en">Issues</span></a>
+      <span><span lang="zh">MIT 或 Apache-2.0 双许可</span><span lang="en">Dual-licensed under MIT or Apache-2.0</span></span>
+    </div>
+  </footer>
+
+  <script>
+    document.getElementById("lang").addEventListener("click", function () {
+      var next = document.documentElement.dataset.lang === "zh" ? "en" : "zh";
+      document.documentElement.dataset.lang = next;
+      document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+      document.title = next === "zh"
+        ? "OpenFarLink：把你在各地的设备连成一个局域网"
+        : "OpenFarLink: your devices, wherever they are, on one private LAN";
+      try { localStorage.setItem("ofl-lang", next); } catch (e) {}
+    });
+    if (document.documentElement.dataset.lang === "en") {
+      document.title = "OpenFarLink: your devices, wherever they are, on one private LAN";
+    }
+  </script>
+</body>
+</html>
