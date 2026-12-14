@@ -423,6 +423,13 @@ pub struct Assist {
     /// 参与 DHT 时路由表中的节点数和替他人保存的记录数。
     #[serde(default)]
     pub dht: Option<(usize, usize)>,
+    /// 本机能否被其他设备连入（设计文档 6.12）：`unknown`、`open`、`unverified`、
+    /// `introducible` 或 `closed`。
+    #[serde(default)]
+    pub class: String,
+    /// IPv6 地址能否被连入。`None` 表示没有 IPv6 或尚未检查。
+    #[serde(default)]
+    pub ipv6: Option<bool>,
 }
 
 /// 发送一条请求。

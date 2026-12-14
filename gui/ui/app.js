@@ -1058,9 +1058,13 @@ function renderAssist() {
   if (!a.strangers_enabled) state = T("已关闭");
   else if (a.paused) state = T("暂停：{0}", a.paused);
   else if (a.reachable === true) state = T("进行中，本机能从公网访问");
+  else if (a.class === "introducible") state = T("未进行，本机在路由器后面，但经介绍后容易连入");
   else if (a.reachable === false) state = T("未进行，本机不能从公网访问");
   else state = T("正在检测本机能否从公网访问");
   parts.push(h("p", {}, state));
+  if (a.ipv6 != null) {
+    parts.push(h("p", { class: "sub" }, a.ipv6 ? T("本机的 IPv6 地址可以从公网连入。") : T("本机的 IPv6 地址不能从公网连入。")));
+  }
   if (a.strangers_enabled && a.reachable) {
     const list = [
       [T("协调连接"), T("{0} 台设备，本月 {1}", a.strangers, bytes(a.month_bytes))],

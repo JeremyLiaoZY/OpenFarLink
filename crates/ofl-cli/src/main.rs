@@ -707,12 +707,19 @@ fn print_status(s: &Status) {
         }
     }
     let a = &s.assist;
-    let reachable = match a.reachable {
-        None => "尚未检查",
-        Some(true) => "可以",
-        Some(false) => "不可以",
+    let reachable = match (a.class.as_str(), a.reachable) {
+        ("open", _) => "可以",
+        ("unverified", _) => "可以（未经第三方确认）",
+        ("introducible", _) => "经介绍后可以连入",
+        ("closed", _) => "只能主动向外连接",
+        (_, None) => "尚未检查",
+        (_, Some(true)) => "可以",
+        (_, Some(false)) => "不可以",
     };
     println!("\n本机作为节点  ID {}，UDP 端口 {}，从公网访问：{reachable}", a.node, a.port);
+    if let Some(v6) = a.ipv6 {
+        println!("  IPv6 能否连入：{}", if v6 { "可以" } else { "不可以" });
+    }
     if let Some(address) = &a.address {
         println!("  公网地址 {address}");
     }

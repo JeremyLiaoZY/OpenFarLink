@@ -31,7 +31,7 @@ pub fn encode(msg: &impl Message) -> Vec<u8> {
 /// 设备发给协助者。
 #[derive(Clone, PartialEq, Message)]
 pub struct Request {
-    #[prost(oneof = "request::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "request::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: Option<request::Kind>,
 }
 
@@ -52,13 +52,15 @@ pub mod request {
         Announce(super::Announce),
         #[prost(message, tag = "7")]
         ListNodes(super::ListNodes),
+        #[prost(message, tag = "8")]
+        CallBackDone(super::CallBackDone),
     }
 }
 
 /// 协助者发给设备。
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub kind: Option<event::Kind>,
 }
 
@@ -81,6 +83,8 @@ pub mod event {
         Announced(super::Announced),
         #[prost(message, tag = "8")]
         Nodes(super::Nodes),
+        #[prost(message, tag = "9")]
+        CallBack(super::CallBack),
     }
 }
 
@@ -106,6 +110,9 @@ pub struct Register {
     /// 节点的访问口令。没有时按陌生人对待。
     #[prost(string, tag = "3")]
     pub password: String,
+    /// 愿意替协助者回连其他设备，用于第三方可达性检查（设计文档 6.12）。
+    #[prost(bool, tag = "4")]
+    pub callback: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -204,12 +211,56 @@ pub struct Announce {
     /// 检查通过后，允许对方推荐给其他设备。
     #[prost(bool, tag = "2")]
     pub publish: bool,
+    /// 另请一台本机从未联系过的设备回连（设计文档 6.12）。
+    #[prost(bool, tag = "3")]
+    pub third_party: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Announced {
+    /// 协助者本人换新端口回连是否成功。
     #[prost(bool, tag = "1")]
     pub reachable: bool,
+    /// 没有进行检查，例如本机看到的地址不是公网地址，或检查过于频繁。此时 `reachable` 无意义。
+    #[prost(bool, tag = "2")]
+    pub skipped: bool,
+    /// 第三方回连的结果。
+    #[prost(enumeration = "ThirdParty", tag = "3")]
+    pub third_party: i32,
+    /// 第三方回连成功时，回连者的 IP，供请求者核对是否曾经联系过。
+    #[prost(string, tag = "4")]
+    pub third_party_ip: String,
+}
+
+/// 第三方回连的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum ThirdParty {
+    /// 没有请求，或找不到愿意回连的设备。
+    None = 0,
+    Reached = 1,
+    Failed = 2,
+}
+
+/// 协助者请本机回连 `target`，确认它能被陌生 IP 连入。
+#[derive(Clone, PartialEq, Message)]
+pub struct CallBack {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    /// 请求者签名的节点信息，回连时据此验证对方身份。
+    #[prost(bytes = "vec", tag = "2")]
+    pub info: Vec<u8>,
+    /// 回连的地址，必须在 `info` 中。
+    #[prost(string, tag = "3")]
+    pub target: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CallBackDone {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(bool, tag = "2")]
+    pub reached: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

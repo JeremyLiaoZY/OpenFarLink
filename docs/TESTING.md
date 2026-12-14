@@ -15,7 +15,7 @@ cargo build --release -p ofl-daemon -p ofl-cli
 sudo python3 tests/netsim/netsim.py target/release
 ```
 
-需要 Linux（WSL2 可用）、root 和 Python 3.12 以上。脚本在隔离的网络命名空间中运行真实的 `ofld`、`ofl` 和虚拟网卡，不改动主机网络，结束后自动清理。可在命令末尾指定场景名，只运行部分场景。全部运行约需 15 分钟。
+需要 Linux（WSL2 可用）、root 和 Python 3.12 以上。模拟的 NAT 可选映射方式（稳定、变化、按规律递增）和过滤方式（按地址和端口、只按地址、不过滤）。脚本在隔离的网络命名空间中运行真实的 `ofld`、`ofl` 和虚拟网卡，不改动主机网络，结束后自动清理。可在命令末尾指定场景名，只运行部分场景。全部运行约需 15 分钟。
 
 | 场景 | 验证内容 |
 |---|---|
@@ -31,6 +31,7 @@ sudo python3 tests/netsim/netsim.py target/release
 | `port_mapping` | 难以打洞时，通过路由器的端口映射直连 |
 | `local_network` | 没有任何节点且地址已变化，靠局域网发现重新连接 |
 | `public_nodes` | 不指定自己的节点，只靠公共节点组网 |
+| `reach_classes` | 按 NAT 的映射和过滤方式分出可达、可介绍和只能向外连接三类，第三方回连由普通设备完成 |
 | `switch_network` | 切换到另一个网络，TCP 连接不断开 |
 | `sleeping` | 休眠后醒来，自动恢复直连 |
 | `small_mtu` | 路径只能通过 1280 字节的包 |

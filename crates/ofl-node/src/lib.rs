@@ -46,6 +46,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 
+pub use crate::announce::{Class as ReachClass, Reach};
 pub use crate::dht::DhtStatus;
 use crate::{
     coordinate::Reply,
@@ -183,8 +184,12 @@ pub(crate) struct Inner {
     mapped: watch::Sender<Option<SocketAddr>>,
     /// 暂停为陌生人服务的原因。
     paused: Mutex<Option<String>>,
-    /// 本机能否从公网到达。`None` 表示尚未检查。
+    /// 本机能否从公网到达，决定是否作为公共节点。`None` 表示尚未检查。
     reachable: watch::Sender<Option<bool>>,
+    /// 可达性检查的详细结果（设计文档 6.12）。
+    reach: Mutex<announce::Reach>,
+    /// 最近替他人回连的时间，用于限制次数。
+    callbacks: Mutex<std::collections::VecDeque<Instant>>,
     /// 网络环境每次变化时加一。
     env: watch::Sender<u64>,
     /// 同时只运行一个端口碰撞，避免触发路由器限制。
@@ -467,6 +472,8 @@ impl Node {
             mapped: watch::Sender::new(None),
             paused: Mutex::default(),
             reachable: watch::Sender::new(None),
+            reach: Mutex::default(),
+            callbacks: Mutex::default(),
             env: watch::Sender::new(0),
             collision: Arc::new(Semaphore::new(1)),
             postponed: Mutex::default(),
@@ -560,6 +567,11 @@ impl Node {
     /// 本机能否从公网到达。`None` 表示尚未确定。
     pub fn reachable(&self) -> Option<bool> {
         *self.inner.reachable.borrow()
+    }
+
+    /// 可达性检查的详细结果。
+    pub fn reach(&self) -> Reach {
+        *self.inner.reach.lock().unwrap()
     }
 
     /// 修改并保存设置，立即生效。

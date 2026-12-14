@@ -16,6 +16,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll, Waker, ready},
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -26,6 +27,10 @@ use ofl_identity::PublicKey;
 use ofl_proto::probe;
 
 pub type SockId = usize;
+
+/// 探测包发往的 IP 记住多久。NAT 的过滤规则通常在几分钟内失效。
+const CONTACT_MEMORY: Duration = Duration::from_secs(900);
+const MAX_PROBED: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -100,6 +105,7 @@ struct Entry {
     /// 若交给系统选择，对方会因来源不符而丢弃。
     reply_from: Option<IpAddr>,
     incoming: bool,
+    created: Instant,
 }
 
 #[derive(Default)]
@@ -130,7 +136,9 @@ impl RouteTable {
         self.next += 1;
         self.ids.insert(route, id);
         let incoming = received_at.is_some();
-        self.routes.insert(id, Entry { route, used: self.clock, reply_from: received_at, incoming });
+        let entry =
+            Entry { route, used: self.clock, reply_from: received_at, incoming, created: Instant::now() };
+        self.routes.insert(id, entry);
         id
     }
 
@@ -157,6 +165,8 @@ pub struct Mux {
     probes: mpsc::Sender<ProbeIn>,
     /// 测试用：模拟链路中断。
     blocked: RwLock<HashSet<Route>>,
+    /// 探测包最近发往的 IP，用于判断本机是否联系过某个 IP。
+    probed: Mutex<HashMap<IpAddr, Instant>>,
     local: SocketAddr,
 }
 
@@ -199,6 +209,7 @@ impl Mux {
             recv_waker: Default::default(),
             probes,
             blocked: Default::default(),
+            probed: Default::default(),
             local: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
         };
         for addr in addrs {
@@ -310,7 +321,33 @@ impl Mux {
             return Ok(());
         }
         let phys = self.phys(sock).ok_or(io::ErrorKind::NotFound)?;
+        {
+            let mut probed = self.probed.lock().unwrap();
+            if probed.len() >= MAX_PROBED {
+                probed.retain(|_, t| t.elapsed() < CONTACT_MEMORY);
+                if probed.len() >= MAX_PROBED {
+                    probed.clear();
+                }
+            }
+            probed.insert(to.ip().to_canonical(), Instant::now());
+        }
         phys.io.try_send_to(data, to).map(|_| ())
+    }
+
+    /// 本机在 `before` 之前是否可能向 `ip` 发过包，经此 IP 的 NAT 过滤因而可能已经放行。
+    /// 无法确定时按联系过处理，因此只会多报。
+    pub fn contacted(&self, ip: IpAddr, before: Instant) -> bool {
+        let ip = ip.to_canonical();
+        let routes = self.routes.lock().unwrap();
+        // 本机发起的路由一律算作联系过；对方发起的，只算 `before` 之前建立的
+        let routed = routes.routes.values().any(|e| match e.route {
+            Route::Direct { addr, .. } => {
+                addr.ip().to_canonical() == ip && (!e.incoming || e.created < before)
+            }
+            _ => false,
+        });
+        drop(routes);
+        routed || self.probed.lock().unwrap().get(&ip).is_some_and(|t| t.elapsed() < CONTACT_MEMORY)
     }
 
     pub fn set_blocked(&self, route: Route, blocked: bool) {
@@ -582,5 +619,23 @@ mod tests {
         assert_eq!(mux.route_of(virt_a), Some(a));
         assert_eq!(mux.route_of(virt_old), None);
         assert!(mux.routes.lock().unwrap().routes.len() <= MAX_ROUTES);
+    }
+
+    #[tokio::test]
+    async fn contacted_addresses() {
+        let (mux, _rx) = Mux::bind(&["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let before = Instant::now();
+        // 本机发起的路由和探测包都算联系过
+        mux.virt(Route::Direct { sock: 0, addr: "1.1.1.1:1".parse().unwrap() });
+        let _ = mux.send_probe(0, "127.0.0.2:9".parse().unwrap(), b"x");
+        assert!(mux.contacted(ip("1.1.1.1"), before));
+        assert!(mux.contacted(ip("127.0.0.2"), before));
+        assert!(mux.contacted(ip("::ffff:1.1.1.1"), before));
+        assert!(!mux.contacted(ip("2.2.2.2"), before));
+        // 对方发起的，只算检查开始之前建立的
+        mux.virt_at(Route::Direct { sock: 0, addr: "3.3.3.3:3".parse().unwrap() }, Some(ip("127.0.0.1")));
+        assert!(!mux.contacted(ip("3.3.3.3"), before));
+        assert!(mux.contacted(ip("3.3.3.3"), Instant::now() + Duration::from_secs(1)));
     }
 }

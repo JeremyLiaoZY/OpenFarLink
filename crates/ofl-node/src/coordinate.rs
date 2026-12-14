@@ -264,7 +264,10 @@ impl Inner {
         let bound = self.transport.mux.socket_addr(0).is_some_and(|a| !a.ip().is_unspecified());
         let observed: Vec<_> =
             observed.into_iter().map(|o| o.seen).filter(|a| bound || !a.ip().is_loopback()).collect();
-        let v4: Vec<_> = observed.iter().filter(|a| a.is_ipv4()).copied().collect();
+        // 同一局域网的设备看到的是私有地址，不能用来判断 NAT 的映射方式
+        let public =
+            |a: &SocketAddr| self.config.allow_private || ofl_nat::is_public(a.ip()) || a.ip().is_loopback();
+        let v4: Vec<_> = observed.iter().filter(|a| a.is_ipv4() && public(a)).copied().collect();
         let nat = ofl_nat::classify(&v4);
         let mut candidates = self.local_addresses();
         candidates.extend(self.mapped.borrow().iter());

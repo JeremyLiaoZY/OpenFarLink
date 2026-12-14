@@ -20,8 +20,8 @@ use ofl_proto::{
     ALPN_NODE,
     control::{StreamKind, StreamOpen},
     message::{
-        self, Announce, Event, Introduce, ListNodes, Mail, MailWatch, Register, RelayOpen, Request, array,
-        event, request,
+        self, Announce, Announced, CallBackDone, Event, Introduce, ListNodes, Mail, MailWatch, Register,
+        RelayOpen, Request, array, event, request,
     },
     probe::{Kind, Probe, ProbeKey, SessionId},
 };
@@ -34,7 +34,8 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 const OBSERVE_TIMEOUT: Duration = Duration::from_millis(400);
 const OBSERVE_TRIES: u64 = 4;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// 包含第三方回连的等待时间。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(40);
 /// 定期更新标识和观测到的地址。
 const REFRESH: Duration = Duration::from_secs(60);
 /// 每隔多少轮索取一次节点名单。已知节点较少时每轮都索取。
@@ -68,7 +69,7 @@ pub struct Helper {
     next: AtomicU64,
     observer: Option<Observer>,
     pub observed: Mutex<Vec<Observation>>,
-    announced: Mutex<Option<oneshot::Sender<bool>>>,
+    announced: Mutex<Option<oneshot::Sender<Announced>>>,
     /// 需要重新登记时加一。
     refresh: watch::Sender<u64>,
 }
@@ -121,12 +122,17 @@ impl Helper {
         result.ok()?.ok()?
     }
 
-    /// 请对方从外部检查本机是否可达。
-    pub async fn announce(&self, info: Vec<u8>, publish: bool) -> Option<bool> {
+    /// 请对方从外部检查本机是否可达。`third_party` 时另请一台本机从未联系过的设备回连。
+    pub async fn announce(&self, info: Vec<u8>, publish: bool, third_party: bool) -> Option<Announced> {
         let (tx, rx) = oneshot::channel();
         *self.announced.lock().unwrap() = Some(tx);
-        self.request(request::Kind::Announce(Announce { info, publish }));
+        self.request(request::Kind::Announce(Announce { info, publish, third_party }));
         tokio::time::timeout(CHECK_TIMEOUT, rx).await.ok()?.ok()
+    }
+
+    /// 告诉协助者替它回连的结果。
+    pub fn callback_done(&self, id: u64, reached: bool) {
+        self.request(request::Kind::CallBackDone(CallBackDone { id, reached }));
     }
 
     /// 从 `sock` 查询对方看到的地址，`port` 为目标序号。
@@ -198,9 +204,10 @@ impl Helper {
             }
             event::Kind::Announced(m) => {
                 if let Some(tx) = self.announced.lock().unwrap().take() {
-                    let _ = tx.send(m.reachable);
+                    let _ = tx.send(m);
                 }
             }
+            event::Kind::CallBack(m) => inner.on_callback(self.clone(), m),
             event::Kind::Nodes(m) => {
                 let mut d = inner.directory.lock().unwrap();
                 let added = m.infos.iter().take(ofl_discovery::MAX_RECOMMENDED);
@@ -286,7 +293,7 @@ async fn connect(
     id: PublicKey,
     addrs: &[String],
 ) -> anyhow::Result<(Connection, Option<StreamLink>)> {
-    let (conn, failed) = connect_udp(inner, id, addrs).await;
+    let (conn, failed) = connect_udp(inner, id, addrs, None).await;
     let last = match conn {
         Ok(conn) => return Ok((conn, None)),
         Err(e) => e,
@@ -305,11 +312,12 @@ async fn connect(
     Err(last)
 }
 
-/// 返回 UDP 连接的结果，失败时一并返回尝试过的地址。
+/// 返回 UDP 连接的结果，失败时一并返回尝试过的地址。`v6` 为真或假时只用该地址族。
 async fn connect_udp(
     inner: &Inner,
     id: PublicKey,
     addrs: &[String],
+    v6: Option<bool>,
 ) -> (anyhow::Result<Connection>, Vec<SocketAddr>) {
     let mut tried = Vec::new();
     let mut last = anyhow::anyhow!("没有可用的地址");
@@ -324,7 +332,7 @@ async fn connect_udp(
                 }
             },
         };
-        for addr in targets {
+        for addr in targets.into_iter().filter(|a| v6.is_none_or(|v6| a.is_ipv6() == v6)) {
             let Some(sock) = inner.main_socket(addr.is_ipv6()) else { continue };
             let route = Route::Direct { sock, addr };
             match inner.transport.connect(&SecretKey::generate(), route, id, ALPN_NODE).await {
@@ -352,6 +360,7 @@ async fn run(
         version: message::VERSION,
         tokens: inner.tokens_for(&id, reference.as_ref()),
         password: password.clone(),
+        callback: inner.serving_strangers(),
     };
     send_message(&mut send, &Request::from(request::Kind::Register(register(inner)))).await?;
     let first: Event = tokio::time::timeout(REGISTER_TIMEOUT, recv_message(&mut recv))
@@ -469,4 +478,37 @@ async fn refresh_loop(
             },
         }
     }
+}
+
+/// 经 IPv6 单独连接节点，请它检查本机的 IPv6 地址能否被连入（设计文档 6.12）。
+/// 平时与节点的连接多经 IPv4，节点只能回连请求者的来源 IP，因此 IPv6 需要另行检查。
+/// 返回节点看到的地址和结果。没有得到结果时返回 `None`。
+pub async fn check_ipv6(inner: &Inner, node: &NodeRef) -> Option<(SocketAddr, bool)> {
+    let id = node.key()?;
+    let (conn, _) = connect_udp(inner, id, &node.addrs, Some(true)).await;
+    let conn = conn.ok()?;
+    let _close = CloseOnDrop(conn.clone());
+    let result = async {
+        let (mut send, mut recv) = conn.open_bi().await.ok()?;
+        let register =
+            Register { version: message::VERSION, password: node.password.clone(), ..Default::default() };
+        send_message(&mut send, &Request::from(request::Kind::Register(register))).await.ok()?;
+        let first: Event = recv_message(&mut recv).await.ok()?;
+        let Some(event::Kind::Registered(info)) = first.kind else { return None };
+        let seen: SocketAddr = info.observed.parse().ok()?;
+        if !seen.is_ipv6() || !(ofl_nat::is_public(seen.ip()) || inner.config.allow_private) {
+            return None;
+        }
+        let signed =
+            ofl_discovery::NodeInfo::new(inner.node_id(), &[seen], now_unix()).sign(&inner.config.node);
+        let announce = Announce { info: signed, publish: false, third_party: false };
+        send_message(&mut send, &Request::from(request::Kind::Announce(announce))).await.ok()?;
+        loop {
+            let event: Event = recv_message(&mut recv).await.ok()?;
+            if let Some(event::Kind::Announced(m)) = event.kind {
+                return (!m.skipped).then_some((seen, m.reachable));
+            }
+        }
+    };
+    tokio::time::timeout(CHECK_TIMEOUT, result).await.ok()?
 }

@@ -7,7 +7,7 @@
 每台设备的默认路由指向一个 TUN，由本程序读取数据包、执行 NAT 并转交，
 因此可以精确控制映射方式、延迟、丢包和中断。只转发 IPv4 UDP。
 
-NAT 一律使用最严格的过滤：只接收曾经发送过的地址和端口。
+NAT 默认使用最严格的过滤：只接收曾经发送过的地址和端口。也可以只按地址过滤，或不过滤。
 """
 
 import fcntl
@@ -75,10 +75,11 @@ def udp(src, dst, data):
 
 
 class Nat:
-    """mapping：stable 为稳定映射，varying 为无规律的变化映射，整数为每次新建映射时端口的增量。"""
+    """mapping：stable 为稳定映射，varying 为无规律的变化映射，整数为每次新建映射时端口的增量。
+    filtering：port 只接收发送过的地址和端口，address 只要求发送过该地址，none 不过滤。"""
 
-    def __init__(self, public, mapping="stable", portmap=False):
-        self.public, self.mapping, self.portmap = public, mapping, portmap
+    def __init__(self, public, mapping="stable", portmap=False, filtering="port"):
+        self.public, self.mapping, self.portmap, self.filtering = public, mapping, portmap, filtering
         self.lifetime = None
         self.reset()
 
@@ -123,7 +124,13 @@ class Nat:
         self.expire()
         if port in self.mapped:
             return self.mapped[port][0]
-        return self.back.get(port) if (port, src) in self.allowed else None
+        if self.filtering == "none":
+            passed = port in self.back
+        elif self.filtering == "address":
+            passed = any(p == port and d[0] == src[0] for p, d in self.allowed)
+        else:
+            passed = (port, src) in self.allowed
+        return self.back.get(port) if passed else None
 
     def pmp(self, src, data):
         """NAT-PMP（RFC 6886）：查询公网地址，以及映射 UDP 端口。"""
@@ -819,6 +826,34 @@ def stranger_relay(bins):
         assert lab.status("p0")["assist"]["stranger_relays"] == 1, "应计入为陌生人转发"
 
 
+def reach_classes(bins):
+    """按 NAT 的映射和过滤方式判断本机能否被连入，第三方回连由愿意协助的普通设备完成。"""
+    public = {"p0": Host("203.0.113.10")}
+    devices = {
+        "a": home(1, filtering="none"),
+        "b": home(2, filtering="address"),
+        "c": home(3),
+        "d": home(4, "varying", filtering="address"),
+    }
+    expect = {"a": "open", "b": "introducible", "c": "closed", "d": "closed"}
+    helping = {n: {"assist_strangers": True, "assist_notified": True} for n in devices}
+    with Lab(bins, public=public, settings=helping, args={"p0": ["--publish-after", "0"]}, **devices) as lab:
+        seed = lab.node("p0", password="")
+        for n in devices:
+            lab.ofl(n, "set", "seeds", seed)
+        lab.until("连上节点", 30, lambda: all(
+            any(x["connected"] for x in lab.status(n)["nodes"]) for n in devices))
+        # 先连上的设备检查时还没有第三方可用，改动设置促使重新检查
+        for n in devices:
+            lab.ofl(n, "set", "relay-members", "off")
+
+        def classes():
+            return {n: lab.status(n)["assist"]["class"] for n in devices}
+        lab.until("判断出类别", 90, lambda: classes() == expect)
+        print(f"  {classes()}")
+        assert lab.status("b")["assist"]["reachable"] is False, "只按地址过滤的设备不应作为公共节点"
+
+
 def switch_network(bins):
     """从 Wi-Fi 换到有线：本机地址和公网地址都变化，TCP 连接不断开。"""
     for victim in "ab":
@@ -999,7 +1034,7 @@ def idle_mapping(bins):
 
 SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
-    coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay,
+    coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay, reach_classes,
     switch_network, sleeping,
     small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
 

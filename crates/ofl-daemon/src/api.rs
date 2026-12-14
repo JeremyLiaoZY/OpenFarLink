@@ -893,6 +893,8 @@ impl Server {
                 node: node.node_id().to_string(),
                 port: node.port(),
                 reachable: node.reachable(),
+                class: node.reach().class.code().into(),
+                ipv6: node.reach().ipv6,
                 address: node.public_addresses().first().map(|a| a.to_string()),
                 strangers_enabled: settings.assist_strangers,
                 paused: node.assist_paused(),

@@ -18,18 +18,19 @@ use anyhow::{Context, bail};
 use bytes::{Bytes, BytesMut};
 use noq::{Connection, RecvStream, SendStream};
 use ofl_discovery::{Directory, NodeInfo};
-use ofl_identity::{SecretKey, random};
+use ofl_identity::{PublicKey, SecretKey, random};
 use ofl_proto::{
     ALPN_NODE, DATAGRAM_RELAY_IN, DATAGRAM_RELAY_OUT,
     message::{
-        self, Announced, Event, IntroduceFailed, Introduced, MAX_MAILBOXES, MAX_PAYLOAD, MAX_TOKENS, Mail,
-        Nodes, Registered, RelayReady, RelayRefused, Request, array, event, request,
+        self, Announced, CallBack, Event, IntroduceFailed, Introduced, MAX_MAILBOXES, MAX_PAYLOAD,
+        MAX_TOKENS, Mail, Nodes, Registered, RelayReady, RelayRefused, Request, ThirdParty, array, event,
+        request,
     },
     probe::{self, Kind, Probe, ProbeKey, SessionId},
 };
 use ofl_transport::{MAX_RELAYED, ProbeIn, Route, Transport, recv_message, remote_route, send_message};
 use prost::Message as _;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     limit::Bucket,
@@ -108,6 +109,8 @@ struct Client {
     mailboxes: HashSet<Address>,
     requests: Bucket,
     announces: Bucket,
+    /// 愿意替本机回连其他设备。
+    callback: bool,
 }
 
 /// 同一标识允许多个登记，请求会转交给所有登记者，防止恶意抢占。
@@ -118,6 +121,8 @@ const TICKET_TTL: Duration = Duration::from_secs(30);
 const EVENT_QUEUE: usize = 256;
 /// 同时进行的可达性检查数量。
 const MAX_CHECKS: usize = 8;
+/// 等待第三方回连结果的时间。
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 转发通道无数据这么久后关闭。
 const RELAY_IDLE: Duration = Duration::from_secs(300);
 
@@ -154,6 +159,8 @@ struct State {
     /// 陌生人转发的总速率。
     relay_traffic: Option<Bucket>,
     usage: Usage,
+    /// 等待中的第三方回连：编号、回连者和结果。
+    callbacks: HashMap<u64, (ClientId, oneshot::Sender<bool>)>,
 }
 
 /// 对外显示的运行情况，只有汇总数量。
@@ -240,6 +247,7 @@ impl Assist {
             pending: HashMap::new(),
             channels: HashMap::new(),
             usage,
+            callbacks: HashMap::new(),
         };
         Arc::new(Self {
             transport,
@@ -439,6 +447,7 @@ impl Assist {
             mailboxes: HashSet::new(),
             requests: Bucket::new(20.0, 100.0, now),
             announces: Bucket::new(1.0 / 60.0, 3.0, now),
+            callback: register.callback,
         };
         s.clients.insert(id, client);
         s.set_tokens(id, &register.tokens);
@@ -472,7 +481,20 @@ impl Assist {
             }
         }
         match req {
-            request::Kind::Register(m) => s.set_tokens(id, &m.tokens),
+            request::Kind::Register(m) => {
+                s.set_tokens(id, &m.tokens);
+                if let Some(c) = s.clients.get_mut(&id) {
+                    c.callback = m.callback;
+                }
+            }
+            request::Kind::CallBackDone(m) => {
+                // 只接受被请求者本人的回答
+                if s.callbacks.get(&m.id).is_some_and(|(c, _)| *c == id)
+                    && let Some((_, tx)) = s.callbacks.remove(&m.id)
+                {
+                    let _ = tx.send(m.reached);
+                }
+            }
             request::Kind::Introduce(m) => {
                 if m.payload.len() > MAX_PAYLOAD {
                     bail!("协调内容过长");
@@ -525,6 +547,7 @@ impl Assist {
     }
 
     /// 从全新的端口回连，确认对方公网可达。目标只能是对方当前的来源 IP，不能用来攻击第三方。
+    /// 对方要求时，另请一台对方从未联系过的设备回连（设计文档 6.12）。
     async fn check(
         self: Arc<Self>,
         id: ClientId,
@@ -532,37 +555,75 @@ impl Assist {
         m: message::Announce,
         allow_private: bool,
     ) {
-        let reachable = async {
-            let _permit = self.checks.try_acquire().ok()?;
+        let found = (|| {
             let from = observed?.ip().to_canonical();
             let (node, info) = NodeInfo::open(&m.info, now_unix())?;
             let target = info.addrs().into_iter().find(|a| a.ip().to_canonical() == from)?;
-            if !allow_private && !is_public(target.ip()) {
-                return None;
-            }
-            let any: IpAddr =
-                if target.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
-            let sock = self.transport.mux.add_socket(SocketAddr::new(any, 0)).ok()?;
-            let route = Route::Direct { sock, addr: target };
-            let result = self.transport.connect(&SecretKey::generate(), route, node, ALPN_NODE).await;
-            if let Ok(conn) = &result {
-                conn.close(0u32.into(), b"checked");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            self.transport.mux.remove_sockets(&HashSet::from([sock]));
-            result.ok().map(|_| node)
-        }
-        .await;
-        if let Some(node) = reachable
-            && m.publish
-        {
+            (allow_private || is_public(target.ip())).then_some((node, target))
+        })();
+        let permit = self.checks.try_acquire().ok();
+        let (Some((node, target)), Some(_permit)) = (found, permit) else {
+            let skipped = Announced { skipped: true, ..Default::default() };
+            self.state.lock().unwrap().notify(id, event::Kind::Announced(skipped));
+            return;
+        };
+        let reachable = call_back(&self.transport, target, node).await;
+        if reachable && m.publish {
             let mut d = self.directory.lock().unwrap();
             // 来源记为节点自己：它已由本机亲自确认
             d.offer(&m.info, node, now_unix());
             d.confirm(&node);
         }
-        let reachable = reachable.is_some();
-        self.state.lock().unwrap().notify(id, event::Kind::Announced(Announced { reachable }));
+        let (third_party, third_party_ip) = match m.third_party {
+            true => self.third_party(id, target, &m.info).await,
+            false => (ThirdParty::None, String::new()),
+        };
+        let announced =
+            Announced { reachable, skipped: false, third_party: third_party.into(), third_party_ip };
+        self.state.lock().unwrap().notify(id, event::Kind::Announced(announced));
+    }
+
+    /// 随机选一台愿意回连、且 IP 与目标不同的设备，请它回连 `target`。
+    async fn third_party(
+        &self,
+        requester: ClientId,
+        target: SocketAddr,
+        info: &[u8],
+    ) -> (ThirdParty, String) {
+        let call = random::<8>();
+        let (tx, rx) = oneshot::channel();
+        let chosen = {
+            let mut s = self.state.lock().unwrap();
+            let ip = target.ip().to_canonical();
+            let mut candidates: Vec<(ClientId, IpAddr)> = s
+                .clients
+                .iter()
+                .filter(|(c, client)| **c != requester && client.callback)
+                .filter_map(|(c, client)| Some((*c, client.ip?.to_canonical())))
+                .filter(|(_, other)| *other != ip)
+                .collect();
+            candidates.sort_unstable_by_key(|(c, _)| *c);
+            let pick = (!candidates.is_empty())
+                .then(|| candidates[(u64::from_be_bytes(random()) % candidates.len() as u64) as usize]);
+            pick.filter(|(c, _)| {
+                let id = u64::from_be_bytes(call);
+                s.callbacks.insert(id, (*c, tx));
+                let request = CallBack { id, info: info.to_vec(), target: target.to_string() };
+                let sent = s.notify(*c, event::Kind::CallBack(request));
+                if !sent {
+                    s.callbacks.remove(&id);
+                }
+                sent
+            })
+        };
+        let Some((_, ip)) = chosen else { return (ThirdParty::None, String::new()) };
+        let result = tokio::time::timeout(CALLBACK_TIMEOUT, rx).await;
+        self.state.lock().unwrap().callbacks.remove(&u64::from_be_bytes(call));
+        match result {
+            Ok(Ok(true)) => (ThirdParty::Reached, ip.to_string()),
+            Ok(Ok(false)) => (ThirdParty::Failed, String::new()),
+            _ => (ThirdParty::None, String::new()),
+        }
     }
 
     /// 原样转给通道的另一端。只有通道两端的设备能使用该通道。
@@ -606,9 +667,34 @@ impl Assist {
     }
 }
 
+/// 从全新的套接字向 `target` 发起握手，确认对方能被连入。只发起一次，不重试。
+pub async fn call_back(transport: &Transport, target: SocketAddr, node: PublicKey) -> bool {
+    let any: IpAddr =
+        if target.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let Ok(sock) = transport.mux.add_socket(SocketAddr::new(any, 0)) else { return false };
+    let route = Route::Direct { sock, addr: target };
+    let result = transport.connect(&SecretKey::generate(), route, node, ALPN_NODE).await;
+    if let Ok(conn) = &result {
+        conn.close(0u32.into(), b"checked");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    transport.mux.remove_sockets(&HashSet::from([sock]));
+    result.is_ok()
+}
+
+/// 检查协助者转来的回连请求：目标须是请求者签名的地址之一，且为公网地址。
+pub fn callback_target(m: &CallBack, allow_private: bool) -> Option<(PublicKey, SocketAddr)> {
+    let (node, info) = NodeInfo::open(&m.info, now_unix())?;
+    let target: SocketAddr = m.target.parse().ok()?;
+    let listed = info.addrs().contains(&target);
+    (listed && (allow_private || is_public(target.ip()))).then_some((node, target))
+}
+
 impl State {
     fn remove_client(&mut self, id: ClientId) {
         self.set_tokens(id, &[]);
+        // 回连者断开时，请求者会等到超时
+        self.callbacks.retain(|_, (c, _)| *c != id);
         self.clients.remove(&id);
     }
 
@@ -736,5 +822,31 @@ impl State {
                 self.pending.insert(ticket, pending);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_targets() {
+        let key = SecretKey::generate();
+        let listed: SocketAddr = "203.0.113.5:27272".parse().unwrap();
+        let info = NodeInfo::new(key.public(), &[listed], now_unix()).sign(&key);
+        let request = |target: &str| CallBack { id: 1, info: info.clone(), target: target.into() };
+        assert_eq!(callback_target(&request("203.0.113.5:27272"), false), Some((key.public(), listed)));
+        // 只能回连请求者签名的地址
+        assert_eq!(callback_target(&request("198.51.100.9:27272"), false), None);
+        assert_eq!(callback_target(&request("203.0.113.5:80"), false), None);
+        let private: SocketAddr = "192.168.1.5:27272".parse().unwrap();
+        let info = NodeInfo::new(key.public(), &[private], now_unix()).sign(&key);
+        let request = CallBack { id: 1, info, target: private.to_string() };
+        assert_eq!(callback_target(&request, false), None);
+        assert!(callback_target(&request, true).is_some());
+        assert_eq!(
+            callback_target(&CallBack { id: 1, info: vec![1, 2], target: private.to_string() }, true),
+            None
+        );
     }
 }
