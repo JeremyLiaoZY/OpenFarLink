@@ -55,7 +55,7 @@ function select(options, value) {
 const dialog = $("dialog");
 
 function openDialog(...children) {
-  $("dialog-body").replaceChildren(...children.filter((c) => c !== null && c !== undefined && c !== false));
+  $("dialog-body").replaceChildren(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
   if (!dialog.open) dialog.showModal();
 }
 
@@ -523,6 +523,14 @@ function renderNetwork(net) {
 
 function renderDevices(net) {
   const parts = [];
+  const asks = net.admin ? net.members.flatMap((m) => m.offered_subnets
+    .filter((s) => !m.subnets.includes(s)).map((s) => ({ m, s }))) : [];
+  if (asks.length) {
+    parts.push(h("h2", {}, "共享局域网的申请"), h("table", {}, h("tbody", {}, asks.map(({ m, s }) => h("tr", {},
+      h("td", {}, `${memberName(m)} 请求共享 `, h("span", { class: "mono" }, s)),
+      h("td", { class: "row end" }, h("button", { onclick: () => approveSubnet(net, m, s) }, "批准")),
+    )))));
+  }
   if (net.admin && net.requests.length) {
     parts.push(h("h2", {}, "加入申请"), h("table", {}, h("tbody", {}, net.requests.map((r) => h("tr", {},
       h("td", {}, r.name || "未命名设备", h("span", { class: "small mono" }, r.fingerprint)),
@@ -549,9 +557,64 @@ function renderDevices(net) {
     ))),
   ));
   parts.push(h("p", { class: "sub" }, "点击设备查看详情和谁能访问它。"));
-
   if (net.admin) parts.push(h("div", { class: "row actions" }, h("button", { onclick: () => invite(net) }, "邀请设备")));
+
+  const lans = net.members.flatMap((m) => m.subnets.map((s) => ({ m, s })));
+  if (lans.length) {
+    parts.push(h("h2", {}, "可访问的局域网"));
+    parts.push(h("p", { class: "sub" }, "这些设备共享了所在的局域网，可以直接访问其中没有安装 OpenFarLink 的设备，例如打印机、摄像头。"));
+    parts.push(h("table", {}, h("tbody", {}, lans.map(({ m, s }) => h("tr", {},
+      h("td", { class: "mono" }, s),
+      h("td", {}, `经 ${memberName(m)}`),
+      h("td", {}, subnetState(m, s)))))));
+  }
+
   return parts;
+}
+
+// ── 子网路由 ──
+
+function subnetState(m, s) {
+  const approved = m.subnets.includes(s);
+  const offered = m.offered_subnets.includes(s);
+  if (approved && offered) {
+    return m.inactive_subnets.includes(s)
+      ? h("span", { class: "bad" }, "未生效：与网络地址段或其他设备共享的网段重叠")
+      : h("span", { class: "ok" }, "可以访问");
+  }
+  if (approved) return h("span", { class: "warn" }, "已批准，等待该设备开启共享");
+  return h("span", { class: "warn" }, "等待管理员批准");
+}
+
+function setSubnets(net, m, list) {
+  return api({ cmd: "update", network: net.id, device: m.id, name: null, owner: null, ipv4: null, subnets: list });
+}
+
+function approveSubnet(net, m, s) {
+  confirmDialog("批准共享局域网",
+    `批准后，网络中的其他设备可以访问“${memberName(m)}”所在的局域网 ${s}。访问规则同样适用。`,
+    () => setSubnets(net, m, [...m.subnets, s]), false);
+}
+
+function renderSubnets(net, m) {
+  const all = [...new Set([...m.subnets, ...m.offered_subnets])];
+  if (!all.length) {
+    return m.me ? [h("h2", {}, "共享的局域网"), h("p", { class: "sub" }, "本机没有共享所在的局域网，可在“本机”页中设置。")] : [];
+  }
+  return [
+    h("h2", {}, "共享的局域网"),
+    h("table", {}, h("tbody", {}, all.map((s) => h("tr", {},
+      h("td", { class: "mono" }, s),
+      h("td", {}, subnetState(m, s)),
+      net.admin && h("td", { class: "row end" }, m.subnets.includes(s)
+        ? h("button", {
+          class: "link danger-text",
+          onclick: () => confirmDialog("取消批准", `其他设备将不能再经“${memberName(m)}”访问 ${s}。`,
+            () => setSubnets(net, m, m.subnets.filter((x) => x !== s))),
+        }, "取消批准")
+        : h("button", { class: "link", onclick: () => approveSubnet(net, m, s) }, "批准")),
+    )))),
+  ];
 }
 
 // 适用于某台设备的规则：直接指向它、指向它的归属或任何设备
@@ -588,6 +651,8 @@ function renderDevice(net, m) {
           async () => { await api({ cmd: "remove", network: net.id, device: m.id }); view.device = null; }),
       }, "移出网络")));
   }
+
+  parts.push(...renderSubnets(net, m));
 
   parts.push(h("h2", {}, "谁能访问这台设备"));
   if (!net.default_deny) {
@@ -875,8 +940,59 @@ function renderLocal() {
   }
   parts.push(h("div", { class: "row actions" }, h("button", { onclick: addForward }, "添加端口转发")));
 
+  parts.push(...renderShare());
   parts.push(...renderAssist());
   return parts;
+}
+
+function renderShare() {
+  const parts = [h("h2", {}, "共享本机所在的局域网")];
+  if (!status.local.can_share) {
+    parts.push(h("p", {}, "目前只有 Linux 设备能共享所在的局域网。本机仍可访问其他设备共享的局域网。"));
+    return parts;
+  }
+  parts.push(h("p", { class: "sub" },
+    "共享后，网络中的其他设备可以访问本机所在局域网中没有安装 OpenFarLink 的设备，例如打印机、摄像头。" +
+    "需要管理员批准，本机是管理员时直接生效。"));
+  const nets = status.networks.filter((n) => n.standing === "member");
+  if (!nets.length) {
+    parts.push(h("p", {}, "需要先加入网络。"));
+    return parts;
+  }
+  parts.push(h("table", {}, h("tbody", {}, nets.map((n) => {
+    const me = n.members.find((m) => m.me);
+    return h("tr", {},
+      h("td", {}, n.name),
+      h("td", {}, n.shared_subnets.length
+        ? n.shared_subnets.map((s) => h("div", {}, h("span", { class: "mono" }, s), " ", me ? subnetState(me, s) : ""))
+        : h("span", { class: "sub" }, "未共享")),
+      h("td", { class: "row end" }, h("button", { class: "secondary", onclick: () => shareDialog(n) }, "设置")));
+  }))));
+  return parts;
+}
+
+function shareDialog(net) {
+  const candidates = [...new Set([...status.local.subnets, ...net.shared_subnets])];
+  const boxes = candidates.map((s) => {
+    const box = h("input", { type: "checkbox", checked: net.shared_subnets.includes(s) });
+    return { s, box, el: h("label", { class: "check" }, box, h("span", { class: "mono" }, s)) };
+  });
+  const extra = h("input", { type: "text", placeholder: "其他网段，例如 192.168.2.0/24，可留空" });
+  openDialog(
+    h("h3", {}, `在“${net.name}”中共享局域网`),
+    candidates.length
+      ? h("p", {}, "本机所在的网段：")
+      : h("p", { class: "sub" }, "没有检测到本机所在的局域网网段，可以手动填写。"),
+    boxes.map((b) => b.el),
+    h("label", {}, "其他网段", extra),
+    h("p", { class: "sub" }, "本机会为其他设备转发到这些网段的连接，并做地址转换，不需要改动路由器。全部取消勾选即停止共享。"),
+    errorLine(),
+    buttons(cancelButton(), submit("保存", async () => {
+      const list = boxes.filter((b) => b.box.checked).map((b) => b.s);
+      list.push(...extra.value.split(/[,，\s]+/).filter(Boolean));
+      await api({ cmd: "share", network: net.id, subnets: list });
+    })),
+  );
 }
 
 function bytes(n) {
@@ -903,7 +1019,55 @@ function renderAssist() {
   }
   parts.push(h("p", { class: "sub" },
     "本机能从公网访问时，会帮助其他用户的设备互相找到对方，并在无法直连时转发加密的数据，本机看不到内容。"));
+
+  const toggle = (key, on, title, text) => h("div", { class: "choice" + (on ? " active" : "") },
+    h("div", {}, h("strong", {}, title), h("div", { class: "sub" }, text)),
+    h("button", { class: on ? "secondary" : "", onclick: () => setSetting(key, on ? "off" : "on") }, on ? "关闭" : "开启"));
+  parts.push(toggle("assist_strangers", a.strangers_enabled, "协助其他用户",
+    "帮助其他 OpenFarLink 用户的设备建立连接。关闭后本机不再出现在公共节点名单中。"));
+  if (a.strangers_enabled) {
+    parts.push(toggle("relay_strangers", a.relay_strangers, "为其他用户转发",
+      "对方无法直连时，经本机转发加密的数据。会占用本机的上传带宽。"));
+    if (a.relay_strangers) {
+      const limit = a.relay_monthly_mb ? `每月最多 ${bytes(a.relay_monthly_mb * 1e6)}` : "不限流量";
+      parts.push(h("p", { class: "sub" }, `转发流量：${limit}。`,
+        h("button", { class: "link", onclick: editRelayLimit }, "修改")));
+    }
+  }
+  parts.push(toggle("relay_members", a.relay_members, "为自己网络中的设备转发",
+    "同一网络中的其他设备无法直连时，可经本机中转。"));
+  parts.push(h("p", { class: "sub" }, tauri && navigator.userAgent.includes("Windows")
+    ? "修改这些设置时，Windows 会请求管理员确认。" : ""));
   return parts;
+}
+
+// 修改本机设置。Windows 上由界面请求管理员确认
+async function setSetting(key, value) {
+  try {
+    if (tauri) await tauri.core.invoke("set_setting", { key, value });
+    else await api({ cmd: "set", key, value });
+    await refresh();
+  } catch (e) {
+    if (String(e.message || e) !== "已取消") alertError(e);
+  }
+}
+
+function editRelayLimit() {
+  const a = status.assist;
+  const gb = h("input", { type: "text", inputmode: "numeric", value: a.relay_monthly_mb ? String(a.relay_monthly_mb / 1000) : "" });
+  openDialog(
+    h("h3", {}, "转发流量上限"),
+    h("label", {}, "每月最多转发（GB），留空表示不限", gb),
+    errorLine(),
+    buttons(cancelButton(), submit("保存", async () => {
+      const v = gb.value.trim();
+      const n = v ? Number(v) : 0;
+      if (!(n >= 0) || !Number.isFinite(n)) throw new Error("请填写数字");
+      const mb = String(Math.round(n * 1000));
+      if (tauri) await tauri.core.invoke("set_setting", { key: "relay_monthly_mb", value: mb });
+      else await api({ cmd: "set", key: "relay_monthly_mb", value: mb });
+    })),
+  );
 }
 
 function render() {
@@ -997,12 +1161,27 @@ function demo(request) {
       const m = find(request.device);
       if (request.name) m.name = request.name;
       if (request.owner != null) m.owner = request.owner;
+      if (request.subnets) m.subnets = request.subnets;
       return { result: "done" };
     }
     case "policy":
       if (request.broadcast != null) net.broadcast = request.broadcast;
       if (request.broadcast_ports) net.broadcast_ports = request.broadcast_ports;
       return { result: "done" };
+    case "share":
+      net.shared_subnets = request.subnets;
+      net.members[0].subnets = request.subnets;
+      net.members[0].offered_subnets = request.subnets;
+      return { result: "done" };
+    case "set": {
+      const a = sample.assist;
+      const on = request.value === "on";
+      if (request.key === "assist_strangers") a.strangers_enabled = on;
+      if (request.key === "relay_strangers") a.relay_strangers = on;
+      if (request.key === "relay_members") a.relay_members = on;
+      if (request.key === "relay_monthly_mb") a.relay_monthly_mb = Number(request.value);
+      return { result: "done" };
+    }
     case "forward-add":
       sample.forwards.push({
         listen: `127.0.0.1:${request.local}`, network: net.name, device: find(request.device).name,
@@ -1020,27 +1199,31 @@ function demo(request) {
 function demoStatus() {
   const member = (name, ip, extra) => ({
     id: Math.random().toString(16).slice(2).padEnd(64, "0"), name, owner: "", fingerprint: "1a2b-3c4d-5e6f-7a8b",
-    ipv4: ip, ipv6: "", dns_name: `${name}.home.ofl.internal`, subnets: [], inactive_subnets: [],
+    ipv4: ip, ipv6: "", dns_name: `${name}.home.ofl.internal`, subnets: [], inactive_subnets: [], offered_subnets: [],
     admin: false, me: false, standing: "member", expires: 0, path: null, rtt_ms: null, reason: null, ...extra,
   });
   const members = [
     member("办公室电脑", "10.60.56.2", { me: true, admin: true, owner: "我" }),
-    member("nas", "10.60.56.3", { path: "直连 203.0.113.7:41641", rtt_ms: 8.4 }),
+    member("nas", "10.60.56.3", {
+      path: "直连 203.0.113.7:41641", rtt_ms: 8.4, subnets: ["192.168.1.0/24"], offered_subnets: ["192.168.1.0/24", "192.168.5.0/24"],
+    }),
     member("笔记本", "10.60.56.4", { owner: "小王", path: "经节点 3f2a 转发", rtt_ms: 46.2 }),
     member("旧电脑", "10.60.56.5", { owner: "小王", reason: "对方离线" }),
   ];
   return {
     version: "0.1.0", device: "", name: "办公室电脑", fingerprint: "9f3e-21aa-07c4-b6d0",
     joins: [], nodes: [], notices: [],
+    local: { subnets: ["192.168.31.0/24"], can_share: true, subnet_routing: false },
     forwards: [{ listen: "127.0.0.1:13389", network: "家里", device: "nas", port: 3389, error: null }],
     assist: {
       notice_needed: false, strangers_enabled: true, reachable: true, paused: null, strangers: 3, month_bytes: 2.1e6,
-      relay_strangers: true, stranger_relays: 1, relay_month_bytes: 3.4e8, dht: [12, 40],
+      relay_strangers: true, stranger_relays: 1, relay_month_bytes: 3.4e8, dht: [12, 40], relay_members: true,
+      relay_monthly_mb: 0,
     },
     networks: [{
       id: "demo", name: "家里", range: "10.60.56.0/24", admin: true, standing: "member", interface: "ofl-demo",
       domain: "home.ofl.internal", invites: [], nodes: [], relay: "any", own_nodes_only: false,
-      default_deny: true, broadcast: false, broadcast_ports: [], policy_version: 3,
+      default_deny: true, broadcast: false, broadcast_ports: [], policy_version: 3, shared_subnets: [],
       rules: [
         { from: "@小王", to: "nas", protocol: "tcp", ports: "445", from_key: "@小王", to_key: members[1].id },
         { from: "*", to: "*", protocol: "icmp", ports: "全部", from_key: "", to_key: "" },

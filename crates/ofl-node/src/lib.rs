@@ -1004,16 +1004,22 @@ async fn publish_presence(inner: Arc<Inner>) {
         tokio::time::sleep(Duration::from_secs(3)).await;
         helpers.borrow_and_update();
         networks.borrow_and_update();
-        let relay = settings.borrow_and_update().relay_members;
+        let s = settings.borrow_and_update().clone();
         for id in inner.networks.ids() {
             let nodes = inner.published_nodes(&id);
             let current = inner.networks.with(&id, |n| {
+                let approved = n.view.members.get(&me).map(|m| m.subnets.clone()).unwrap_or_default();
+                let subnets = s.offered_subnets(&id, &approved);
                 let p = n.view.presence.get(&me);
-                let same = p.is_some_and(|p| p.relay == relay && (p.nodes == nodes || nodes.is_empty()));
-                same || !n.view.members.contains_key(&me)
+                let same = p.is_some_and(|p| {
+                    p.relay == s.relay_members
+                        && p.subnets == subnets
+                        && (p.nodes == nodes || nodes.is_empty())
+                });
+                (same || !n.view.members.contains_key(&me), subnets)
             });
-            if current == Some(false) {
-                let issued = inner.networks.publish_presence(&id, nodes, relay);
+            if let Some((false, subnets)) = current {
+                let issued = inner.networks.publish_presence(&id, nodes, s.relay_members, subnets);
                 inner.broadcast(&id, &issued, None);
             }
         }

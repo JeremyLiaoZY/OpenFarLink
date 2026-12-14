@@ -356,3 +356,38 @@ async fn access_verdicts() {
     let stranger = SecretKey::generate().public();
     assert_eq!(verdict(&a.node.networks().view(&net).unwrap(), &stranger, &ib, Protocol::Tcp, 22), None);
 }
+
+/// 成员经在线信息申请共享网段，管理员据此批准；关闭共享后不再提供。
+#[tokio::test(flavor = "multi_thread")]
+async fn subnet_requests() {
+    use ofl_identity::Subnet;
+    use ofl_node::network::MemberChange;
+
+    let server = server(false).await;
+    let (a, b) = (device("a").await, device("b").await);
+    let net = create(&a, "home", &server);
+    invite(&a, &net, &b).await;
+    let lan: Subnet = "192.168.50.0/24".parse().unwrap();
+    let offered = |subnets: &[Subnet]| {
+        let view = a.node.networks().view(&net).unwrap();
+        view.presence.get(&b.node.id()).is_some_and(|p| p.subnets == subnets)
+    };
+    b.node
+        .update_settings(|s| {
+            s.subnet_routing = true;
+            s.shared_subnets.insert(net.to_string(), vec![lan.to_string()]);
+        })
+        .unwrap();
+    until("管理员收到申请", 15, || offered(&[lan])).await;
+    let change = MemberChange { subnets: Some(vec![lan]), ..Default::default() };
+    a.node.update_member(&net, &b.node.id(), change).unwrap();
+    until("批准生效", 10, || {
+        b.node.networks().view(&net).unwrap().members[&b.node.id()].active_subnets == [lan]
+    })
+    .await;
+    b.node.update_settings(|s| _ = s.shared_subnets.insert(net.to_string(), vec![])).unwrap();
+    until("不再提供", 15, || offered(&[])).await;
+    // 没有单独设置时，沿用 subnet-routing：转发已批准的全部网段
+    b.node.update_settings(|s| _ = s.shared_subnets.remove(&net.to_string())).unwrap();
+    until("沿用已批准的网段", 15, || offered(&[lan])).await;
+}

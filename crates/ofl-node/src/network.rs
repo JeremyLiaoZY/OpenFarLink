@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, bail};
 use ofl_identity::{
     AdminContact, BoxPublic, BoxSecret, DiscoveryKey, InviteLink, Member, MemberKind, NodeRef, Preauthorized,
-    PublicKey, RecordSet, SecretKey, SignedRecord, Standing, View,
+    PublicKey, RecordSet, SecretKey, SignedRecord, Standing, Subnet, View,
     record::{
         AdminGrant, AdminRevoke, Genesis, InviteClaim, InviteGrant, InviteRevoke, Kind, MemberRevoke, Policy,
         Presence, RelayMode,
@@ -627,14 +627,20 @@ impl Networks {
         })
     }
 
-    pub fn publish_presence(&self, id: &PublicKey, nodes: Vec<NodeRef>, relay: bool) -> Issued {
+    pub fn publish_presence(
+        &self,
+        id: &PublicKey,
+        nodes: Vec<NodeRef>,
+        relay: bool,
+        subnets: Vec<Subnet>,
+    ) -> Issued {
         let now = now_unix();
         self.modify(id, |n, me| {
             if n.view.standing(&me.public()) != Standing::Member {
                 bail!("本机不是成员");
             }
             let time = n.view.presence.get(&me.public()).map_or(now, |p| now.max(p.time + 1));
-            Ok(vec![n.set.issue(me, Kind::Presence(Presence { time, nodes, relay }))?])
+            Ok(vec![n.set.issue(me, Kind::Presence(Presence { time, nodes, relay, subnets }))?])
         })
         .unwrap_or_default()
     }

@@ -386,6 +386,10 @@ pub struct Presence {
     /// 愿意为同网络设备转发。
     #[prost(bool, tag = "3")]
     pub relay: bool,
+    /// 本机已开启转发、愿意让其他成员访问的网段。须由管理员写入成员证书才生效，
+    /// 未批准的即为申请。
+    #[prost(message, repeated, tag = "4")]
+    pub subnets: Vec<Subnet>,
 }
 
 fn signed_bytes(network: &PublicKey, body: &[u8]) -> Vec<u8> {

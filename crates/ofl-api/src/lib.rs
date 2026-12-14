@@ -133,6 +133,11 @@ pub enum Request {
         network: Option<String>,
         index: usize,
     },
+    /// 设置本机在该网络中共享的局域网网段，空列表表示不再共享。本机是管理员时同时批准。
+    Share {
+        network: Option<String>,
+        subnets: Vec<String>,
+    },
     /// 一次修改访问模式和全部规则，供界面使用。`base` 为界面所见的策略版本，
     /// 期间有人改过策略时拒绝，以免覆盖他人的修改。
     Access {
@@ -212,6 +217,18 @@ pub struct Status {
     pub notices: Vec<String>,
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    #[serde(default)]
+    pub local: Local,
+}
+
+/// 本机所在局域网的情况，用于共享局域网。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Local {
+    /// 本机物理网卡所在的 IPv4 网段。
+    pub subnets: Vec<String>,
+    /// 本系统能否共享局域网（目前只有 Linux）。
+    pub can_share: bool,
+    pub subnet_routing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -246,6 +263,9 @@ pub struct Network {
     pub default_deny: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// 本机在该网络中申请共享的网段。
+    #[serde(default)]
+    pub shared_subnets: Vec<String>,
     /// 策略版本，修改访问规则时作为 `Access` 的 `base`。
     #[serde(default)]
     pub policy_version: u64,
@@ -285,6 +305,9 @@ pub struct Member {
     pub subnets: Vec<String>,
     #[serde(default)]
     pub inactive_subnets: Vec<String>,
+    /// 该设备已开启转发、愿意共享的网段。其中未批准的即为申请。
+    #[serde(default)]
+    pub offered_subnets: Vec<String>,
     pub admin: bool,
     pub me: bool,
     /// `member`、`provisional`、`revoked`、`expired` 或 `suspended`。
@@ -355,6 +378,9 @@ pub struct Assist {
     pub relay_month_bytes: u64,
     /// 名单中的公共节点数量。
     pub known_nodes: usize,
+    /// 为陌生人转发的每月流量上限（MB），0 表示不限。
+    #[serde(default)]
+    pub relay_monthly_mb: u64,
     /// 参与 DHT 时路由表中的节点数和替他人保存的记录数。
     #[serde(default)]
     pub dht: Option<(usize, usize)>,

@@ -933,6 +933,15 @@ def subnet_routes(bins):
                     assert f.read().split()[0] == lab.ip("a"), "未做转换时，源地址应为 a 的虚拟地址"
                 print(f"  开启后 {took:.1f} 秒内包经 b 到达 192.168.2.3（本机没有 nft 和 iptables，未验证源地址转换）")
             assert lab.member("a", "b")["subnets"] == ["192.168.2.0/24"]
+            # 用 ofl share 设置后以设置为准：停止共享后不再转发，再次共享时管理员能看到
+            lab.ofl("b", "share")
+            lab.until("a 看到停止共享", 15, lambda: lab.member("a", "b")["offered_subnets"] == [])
+            if translate:
+                lab.until("停止转发", 15, lambda: not udp_echo("a", "192.168.2.3"))
+            lab.ofl("b", "share", "192.168.2.0/24")
+            lab.until("a 看到共享", 15, lambda: lab.member("a", "b")["offered_subnets"] == ["192.168.2.0/24"])
+            if translate:
+                lab.until("恢复访问", 30, lambda: udp_echo("a", "192.168.2.3"))
         finally:
             server.kill()
 

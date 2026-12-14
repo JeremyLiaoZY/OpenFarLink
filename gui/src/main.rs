@@ -35,6 +35,65 @@ async fn call(request: Request) -> Result<Response, String> {
     tauri::async_runtime::spawn_blocking(move || send(&request)).await.map_err(|e| e.to_string())?
 }
 
+/// 界面中可以修改的本机设置，与后台的 `ASSIST_SETTINGS` 一致。
+const SETTINGS: &[&str] = &["assist_strangers", "relay_strangers", "relay_members", "relay_monthly_mb"];
+
+/// 修改本机设置。Windows 上普通用户无权修改，此时弹出管理员确认，经命令行 ofl 完成。
+#[tauri::command]
+async fn set_setting(key: String, value: String) -> Result<(), String> {
+    if !SETTINGS.contains(&key.as_str())
+        || value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("无效的设置".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let request = Request::Set { key: key.clone(), value: value.clone() };
+        match send(&request)? {
+            Response::Error { message } if cfg!(windows) && message.contains("管理员") => {
+                elevated_set(&key, &value)
+            }
+            Response::Error { message } => Err(message),
+            _ => Ok(()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 以管理员身份运行已安装的 ofl.exe。键和值已检查只含字母和数字。
+#[cfg(windows)]
+fn elevated_set(key: &str, value: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // 使用 ofld install 安装到 Program Files 的副本，普通用户无法改写
+    let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    let cli = std::path::Path::new(&base).join("OpenFarLink").join("ofl.exe");
+    if !cli.exists() {
+        return Err("找不到 ofl.exe，请先以管理员身份运行 ofld install".into());
+    }
+    let path = cli.display().to_string().replace('\'', "''");
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath '{path}' -ArgumentList 'set','{key}','{value}' \
+         -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}"
+    );
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("无法请求管理员确认：{e}"))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(1223) => Err("已取消".into()),
+        _ => Err("修改失败".into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn elevated_set(_: &str, _: &str) -> Result<(), String> {
+    Err("此操作需要管理员权限".into())
+}
+
 /// 把邀请链接画成二维码（SVG），供手机扫描。
 #[tauri::command]
 fn qr(text: String) -> Result<String, String> {
@@ -98,7 +157,7 @@ fn tray_text() -> String {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![call, qr])
+        .invoke_handler(tauri::generate_handler![call, qr, set_setting])
         .setup(|app| {
             let tray = tray(app.handle())?;
             std::thread::spawn(move || {

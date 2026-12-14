@@ -120,16 +120,17 @@ pub fn group_id(name: &str) -> Option<u32> {
     })
 }
 
+/// 图形界面中可以修改的协助设置。Linux 上 openfarlink 组的用户可以直接修改，
+/// Windows 上由界面请求管理员确认。
+pub const ASSIST_SETTINGS: &[&str] =
+    &["assist_strangers", "relay_strangers", "relay_members", "relay_monthly_mb"];
+
 /// 需要以管理员身份运行的请求：涉及恢复短语、管理员任免、本机设置，或向局域网开放端口。
 pub fn requires_admin(request: &ofl_api::Request) -> bool {
     use ofl_api::Request::*;
     match request {
-        Phrase { .. }
-        | ConfirmBackup { .. }
-        | AdminAdd { .. }
-        | AdminRevoke { .. }
-        | Settings
-        | Set { .. } => true,
+        Phrase { .. } | ConfirmBackup { .. } | AdminAdd { .. } | AdminRevoke { .. } | Settings => true,
+        Set { key, .. } => !(cfg!(unix) && ASSIST_SETTINGS.contains(&key.replace('-', "_").as_str())),
         NodeAdd { local, .. } | NodeRemove { local, .. } => *local,
         ForwardAdd { bind, .. } => bind
             .as_deref()
@@ -159,5 +160,8 @@ mod tests {
         assert!(!requires_admin(&forward(None)));
         assert!(!requires_admin(&forward(Some("127.0.0.1"))));
         assert!(requires_admin(&forward(Some("0.0.0.0"))));
+        let set = |key: &str| Request::Set { key: key.into(), value: "on".into() };
+        assert!(requires_admin(&set("port")));
+        assert_eq!(requires_admin(&set("relay-strangers")), cfg!(windows));
     }
 }

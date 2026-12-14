@@ -548,6 +548,46 @@ impl Server {
                     p.rules.remove(index - 1);
                 })?;
             }
+            Request::Share { network, subnets } => {
+                if !cfg!(target_os = "linux") {
+                    bail!("目前只有 Linux 设备能共享所在的局域网");
+                }
+                let id = self.network(network.as_deref())?;
+                let view = self.view(&id)?;
+                let range = view.genesis.as_ref().map(|g| Subnet { ip: g.ipv4, prefix: g.prefix });
+                let mut list = Vec::new();
+                for text in &subnets {
+                    let s: Subnet = text.trim().parse().map_err(anyhow::Error::msg)?;
+                    if !Ipv4Addr::from(s.ip).is_private() || s.prefix < 8 {
+                        bail!("{s} 不是局域网网段，只能共享 10.x、172.16-31.x、192.168.x 等私有地址");
+                    }
+                    if range.is_some_and(|r| r.overlaps(&s)) {
+                        bail!("{s} 与网络自身的地址段重叠");
+                    }
+                    list.push(s);
+                }
+                list.sort();
+                list.dedup();
+                if list.len() > 16 {
+                    bail!("最多共享 16 个网段");
+                }
+                let texts: Vec<String> = list.iter().map(ToString::to_string).collect();
+                let others = node.networks().each(|n, v| {
+                    *n != id && v.view.members.get(&node.id()).is_some_and(|m| !m.subnets.is_empty())
+                });
+                let key = id.to_string();
+                node.update_settings(|s| {
+                    s.shared_subnets.insert(key.clone(), texts);
+                    let sharing = s.shared_subnets.values().any(|l| !l.is_empty());
+                    // 其他网络仍按旧方式转发已批准的网段时，保持开启
+                    let legacy = others.iter().any(|o| *o) && s.subnet_routing;
+                    s.subnet_routing = sharing || legacy;
+                })?;
+                if view.admins.contains(&node.id()) {
+                    let change = MemberChange { subnets: Some(list), ..Default::default() };
+                    node.update_member(&id, &node.id(), change)?;
+                }
+            }
             Request::Access { network, base, default_deny, rules } => {
                 let id = self.network(network.as_deref())?;
                 let current = self.view(&id)?.policy.version;
@@ -644,7 +684,9 @@ impl Server {
         use serde_json::{Value, json};
         let mut settings = serde_json::to_value(self.node.settings())?;
         let name = key.replace('-', "_");
-        let slot = settings.get_mut(&name).filter(|_| !matches!(&name[..], "assist_notified" | "nodes"));
+        let slot = settings
+            .get_mut(&name)
+            .filter(|_| !matches!(&name[..], "assist_notified" | "nodes" | "shared_subnets"));
         let Some(slot) = slot else { bail!("没有设置项“{key}”，可用 ofl settings 查看") };
         *slot = match slot {
             Value::Bool(_) => match value {
@@ -718,6 +760,11 @@ impl Server {
                             .filter(|s| !m.active_subnets.contains(s))
                             .map(ToString::to_string)
                             .collect(),
+                        offered_subnets: v
+                            .presence
+                            .get(&m.device)
+                            .map(|p| p.subnets.iter().map(ToString::to_string).collect())
+                            .unwrap_or_default(),
                         admin: m.admin,
                         me: m.device == me,
                         standing: match m.kind {
@@ -777,6 +824,7 @@ impl Server {
                 own_nodes_only: v.policy.own_nodes_only,
                 default_deny: v.policy.default_deny,
                 policy_version: v.policy.version,
+                shared_subnets: settings.shared_subnets.get(&id.to_string()).cloned().unwrap_or_default(),
                 rules: v.policy.rules.iter().map(|r| format_rule(v, r)).collect(),
                 broadcast: v.policy.broadcast,
                 broadcast_ports: v
@@ -836,9 +884,15 @@ impl Server {
                 relay_strangers: settings.relay_strangers,
                 stranger_relays: stats.stranger_relays,
                 relay_month_bytes: stats.relay_month_bytes,
+                relay_monthly_mb: settings.relay_monthly_mb,
                 dht: node.dht_status().map(|d| (d.nodes, d.records)),
             },
             notices,
+            local: api::Local {
+                subnets: crate::routes::local_subnets().iter().map(ToString::to_string).collect(),
+                can_share: cfg!(target_os = "linux"),
+                subnet_routing: settings.subnet_routing,
+            },
             forwards: self
                 .forwards
                 .list()

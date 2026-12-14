@@ -97,6 +97,9 @@ enum Command {
     /// 把本机端口转发到其他设备，不经虚拟网卡
     #[command(subcommand)]
     Forward(ForwardCommand),
+    /// 共享本机所在的局域网，例如 ofl share 192.168.1.0/24。不带网段表示不再共享。
+    /// 本机是管理员时直接生效，否则等管理员批准（目前只支持 Linux）
+    Share { subnets: Vec<String> },
     /// 修改网络策略
     Policy {
         /// 允许的转发：any、members（仅同网络设备）或 none
@@ -458,6 +461,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Rule(RuleCommand::Remove { index }) => {
             client.done(Request::RuleRemove { network, index }, "规则已删除")?;
+        }
+        Command::Share { subnets } => {
+            let message = if subnets.is_empty() {
+                "已停止共享"
+            } else {
+                "已开启共享。本机不是管理员时，需等管理员批准后生效"
+            };
+            client.done(Request::Share { network, subnets }, message)?;
         }
         Command::Rule(RuleCommand::Check { from, to, proto, port }) => {
             let request = Request::Check { network, from, to, protocol: proto, port };

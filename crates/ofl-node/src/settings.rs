@@ -64,6 +64,8 @@ pub struct Settings {
     pub lan_discovery: bool,
     /// 为其他成员转发到管理员批准的本机网段（设计文档 8.5）。
     pub subnet_routing: bool,
+    /// 按网络 ID 记录本机申请共享的网段，开启转发时随在线信息发布，供管理员批准。
+    pub shared_subnets: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// 程序预置的种子节点，由项目方运行（设计文档 6.2）。
@@ -103,6 +105,7 @@ impl Default for Settings {
             port_mapping: true,
             lan_discovery: true,
             subnet_routing: false,
+            shared_subnets: Default::default(),
         }
     }
 }
@@ -116,6 +119,21 @@ impl Settings {
             bail!("访问口令过长");
         }
         Ok(())
+    }
+
+    /// 本机在该网络中愿意转发的网段。用界面或 `ofl share` 设置过的，以设置为准；
+    /// 否则沿用 `subnet-routing` 的做法，转发管理员批准的全部网段。
+    pub fn offered_subnets(&self, network: &PublicKey, approved: &[record::Subnet]) -> Vec<record::Subnet> {
+        if !self.subnet_routing {
+            return Vec::new();
+        }
+        let mut list = match self.shared_subnets.get(&network.to_string()) {
+            Some(shared) => shared.iter().filter_map(|s| s.parse().ok()).collect(),
+            None => approved.to_vec(),
+        };
+        list.sort();
+        list.dedup();
+        list
     }
 
     pub fn node_refs(&self) -> Vec<NodeRef> {

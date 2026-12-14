@@ -32,7 +32,7 @@ pub struct Routes {
 }
 
 /// 本机物理网卡所在的 IPv4 网段，排除虚拟网卡。
-fn local_subnets() -> Vec<Subnet> {
+pub fn local_subnets() -> Vec<Subnet> {
     let list = if_addrs::get_if_addrs().unwrap_or_default();
     list.iter()
         .filter(|i| !i.name.starts_with("ofl-") && !i.name.starts_with("OpenFarLink-") && !i.is_loopback())
@@ -52,7 +52,7 @@ impl Routes {
     pub async fn apply(&mut self, node: &Node, nics: &BTreeMap<PublicKey, String>) {
         let me = node.id();
         let local = local_subnets();
-        let routing = node.settings().subnet_routing;
+        let settings = node.settings();
         let mut routes = BTreeSet::new();
         let mut nat = BTreeSet::new();
         let mut skipped = Vec::new();
@@ -69,7 +69,11 @@ impl Routes {
                 .filter(|m| m.device != me)
                 .flat_map(|m| m.active_subnets.clone())
                 .collect();
-            let mine = v.members.get(&me).map(|m| m.active_subnets.clone()).unwrap_or_default();
+            // 只转发本机愿意共享的网段
+            let mine = v.members.get(&me).map_or_else(Vec::new, |m| {
+                let offered = settings.offered_subnets(id, &m.subnets);
+                m.active_subnets.iter().filter(|s| offered.contains(s)).copied().collect()
+            });
             Some((nic.clone(), range, theirs, mine))
         });
         for (nic, range, theirs, mine) in per_network.into_iter().flatten() {
@@ -81,7 +85,7 @@ impl Routes {
                     routes.insert(Route { nic: nic.clone(), subnet });
                 }
             }
-            if routing && let Some(from) = range {
+            if let Some(from) = range {
                 nat.extend(mine.into_iter().map(|to| Nat { from, to }));
             }
         }
