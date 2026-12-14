@@ -108,11 +108,16 @@ async fn strangers_relay() {
     until("计入陌生人转发", 5, || stats().stranger_relays == 1 && stats().relay_month_bytes > 0).await;
 
     node.node.update_settings(|s| s.relay_monthly_mb = 1).unwrap();
-    for _ in 0..1000 {
-        let _ = send(&a, &b, &net, 1280);
-        tokio::task::yield_now().await;
+    // 部分包可能在途中丢弃，一直发到停止转发为止
+    let start = std::time::Instant::now();
+    while stats().stranger_relays > 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "达到上限后应停止转发");
+        for _ in 0..100 {
+            let _ = send(&a, &b, &net, 1280);
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    until("达到上限后停止转发", 10, || stats().stranger_relays == 0).await;
     assert!(stats().relay_month_bytes >= 1_000_000);
 }
 

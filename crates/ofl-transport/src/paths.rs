@@ -23,6 +23,8 @@ const PROBE_AFTER: Duration = Duration::from_millis(400);
 /// 主动探测至少持续这么久、发送这么多次仍无回应，才判定路径中断。
 const PROBE_MIN: Duration = Duration::from_millis(600);
 const PROBE_COUNT: u32 = 3;
+/// 每隔这么多次检查，在近来没有发过包的路径上发一个 ping，约 1 秒，短于保活间隔。
+const SPEAK_EVERY: u32 = 5;
 /// 中断的路径恢复回应后，稳定这么久才重新参与选择，避免来回切换。
 const RECOVER_AFTER: Duration = Duration::from_secs(2);
 
@@ -72,6 +74,8 @@ pub struct Paths {
     conn: WeakConnectionHandle,
     live: Mutex<BTreeSet<PathId>>,
     health: Mutex<HashMap<PathId, Health>>,
+    /// 上次检查时每条路径已发出的数据报数。
+    sent: Mutex<HashMap<PathId, u64>>,
     /// 路径集合或选择每次变化时加一。
     changed: watch::Sender<u64>,
 }
@@ -83,6 +87,7 @@ impl Paths {
             conn: conn.weak_handle(),
             live: Mutex::new(BTreeSet::from([PathId::ZERO])),
             health: Mutex::default(),
+            sent: Mutex::default(),
             changed: watch::Sender::new(0),
         });
         let mut events = conn.path_events();
@@ -96,19 +101,24 @@ impl Paths {
                 }
             }
         });
-        if side.is_client() {
-            let me = Arc::downgrade(&this);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(CHECK_INTERVAL).await;
-                    let Some(this) = me.upgrade() else { return };
-                    if this.conn.upgrade().is_none_or(|c| c.close_reason().is_some()) {
-                        return;
-                    }
+        let me = Arc::downgrade(&this);
+        tokio::spawn(async move {
+            let mut ticks = 0u32;
+            loop {
+                tokio::time::sleep(CHECK_INTERVAL).await;
+                let Some(this) = me.upgrade() else { return };
+                if this.conn.upgrade().is_none_or(|c| c.close_reason().is_some()) {
+                    return;
+                }
+                if side.is_client() {
                     this.check_health();
                 }
-            });
-        }
+                ticks += 1;
+                if ticks.is_multiple_of(SPEAK_EVERY) {
+                    this.speak();
+                }
+            }
+        });
         this
     }
 
@@ -135,6 +145,25 @@ impl Paths {
         if changed {
             self.select();
             self.changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// 在本端近来没有发过包的路径上发一个 ping。
+    ///
+    /// QUIC 收到包时也会推迟本端的保活，对方在某条路径上发得更勤时，本端就不再在这条路径上发包，
+    /// 确认又可能经其他路径送回。对方因此在这条路径上什么也收不到，会误判路径中断。
+    fn speak(&self) {
+        let Some(conn) = self.conn.upgrade() else { return };
+        let live = self.live.lock().unwrap().clone();
+        let mut sent = self.sent.lock().unwrap();
+        sent.retain(|id, _| live.contains(id));
+        for id in live {
+            let Some(now) = conn.path_stats(id).map(|s| s.udp_tx.datagrams) else { continue };
+            if sent.insert(id, now) == Some(now)
+                && let Some(path) = conn.path(id)
+            {
+                let _ = path.ping();
+            }
         }
     }
 
