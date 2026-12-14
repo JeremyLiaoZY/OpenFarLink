@@ -203,6 +203,16 @@ enum RuleCommand {
     },
     /// 按 ofl rule list 中的序号删除规则
     Remove { index: usize },
+    /// 检查一台设备能否访问另一台设备，例如 ofl rule check 笔记本 nas --proto tcp --port 22
+    Check {
+        from: String,
+        to: String,
+        /// tcp、udp 或 icmp
+        #[arg(long, default_value = "tcp")]
+        proto: String,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -448,6 +458,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Rule(RuleCommand::Remove { index }) => {
             client.done(Request::RuleRemove { network, index }, "规则已删除")?;
+        }
+        Command::Rule(RuleCommand::Check { from, to, proto, port }) => {
+            let request = Request::Check { network, from, to, protocol: proto, port };
+            let Response::Check { allowed, reason } = client.call(&request)? else {
+                bail!("后台服务的回复不符合预期");
+            };
+            println!("{}：{reason}", if allowed { "可以访问" } else { "不能访问" });
         }
         Command::Phrase => {
             let Response::Phrase { phrase } = client.call(&Request::Phrase { network })? else {

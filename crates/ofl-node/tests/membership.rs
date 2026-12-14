@@ -317,3 +317,42 @@ async fn offline_peer_is_explained() {
     server.node.shutdown().await;
     until("说明没有节点", 90, || a.node.status()[0].reason == Some(Reason::NoNode)).await;
 }
+
+/// 访问检查说明放行的原因，与实际执行的规则一致。
+#[tokio::test(flavor = "multi_thread")]
+async fn access_verdicts() {
+    use ofl_identity::{PortRange, Protocol, Rule, Selector};
+    use ofl_node::acl::{Verdict, verdict};
+
+    let server = server(false).await;
+    let (a, b) = (device("a").await, device("b").await);
+    let net = create(&a, "home", &server);
+    invite(&a, &net, &b).await;
+    let (ia, ib) = (a.node.id(), b.node.id());
+    let check = |p, port| verdict(&a.node.networks().view(&net).unwrap(), &ia, &ib, p, port);
+    assert_eq!(check(Protocol::Tcp, 22), Some(Verdict::Open));
+
+    let to_b = Selector { device: ib.as_bytes().to_vec(), owner: String::new() };
+    let ssh = Rule {
+        from: None,
+        to: Some(to_b),
+        protocol: Protocol::Tcp as i32,
+        ports: vec![PortRange { first: 22, last: 22 }],
+    };
+    let ping = Rule { from: None, to: None, protocol: Protocol::Icmp as i32, ports: vec![] };
+    a.node
+        .set_policy(&net, |p| {
+            p.default_deny = true;
+            p.rules = vec![ping, ssh];
+        })
+        .unwrap();
+    assert_eq!(check(Protocol::Tcp, 22), Some(Verdict::Rule(1)));
+    assert_eq!(check(Protocol::Icmp, 0), Some(Verdict::Rule(0)));
+    assert_eq!(check(Protocol::Tcp, 23), Some(Verdict::Denied));
+    assert_eq!(check(Protocol::Udp, 22), Some(Verdict::Denied));
+    // 方向相反时规则不适用
+    let back = verdict(&a.node.networks().view(&net).unwrap(), &ib, &ia, Protocol::Tcp, 22);
+    assert_eq!(back, Some(Verdict::Denied));
+    let stranger = SecretKey::generate().public();
+    assert_eq!(verdict(&a.node.networks().view(&net).unwrap(), &stranger, &ib, Protocol::Tcp, 22), None);
+}

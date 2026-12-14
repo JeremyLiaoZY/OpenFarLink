@@ -15,6 +15,7 @@ use ofl_identity::{
 };
 use ofl_node::{
     InviteOptions, JoinState, Node,
+    acl::Verdict,
     network::MemberChange,
     settings::{format_node, parse_node},
 };
@@ -226,8 +227,19 @@ fn format_selector(view: &View, s: Option<&Selector>) -> String {
     }
 }
 
+/// 可再次解析的写法，见 `api::Rule::from_key`。
+fn selector_key(s: Option<&Selector>) -> String {
+    match s {
+        None => String::new(),
+        Some(s) if !s.owner.is_empty() => format!("@{}", s.owner),
+        Some(s) => PublicKey::from_slice(&s.device).map(|d| d.to_string()).unwrap_or_default(),
+    }
+}
+
 fn format_rule(view: &View, r: &Rule) -> api::Rule {
     api::Rule {
+        from_key: selector_key(r.from.as_ref()),
+        to_key: selector_key(r.to.as_ref()),
         from: format_selector(view, r.from.as_ref()),
         to: format_selector(view, r.to.as_ref()),
         protocol: match r.protocol() {
@@ -334,6 +346,20 @@ impl Server {
             Some(t) => {
                 Some(Selector { device: self.device(network, t)?.as_bytes().to_vec(), owner: String::new() })
             }
+        })
+    }
+
+    fn rule(&self, network: &PublicKey, spec: &api::RuleSpec) -> anyhow::Result<Rule> {
+        let protocol = parse_protocol(spec.protocol.as_deref())?;
+        let ports = spec.ports.as_deref().map(parse_ports).transpose()?.unwrap_or_default();
+        if !ports.is_empty() && !matches!(protocol, Protocol::Tcp | Protocol::Udp) {
+            bail!("指定端口时，协议须为 tcp 或 udp");
+        }
+        Ok(Rule {
+            from: self.selector(network, spec.from.as_deref())?,
+            to: self.selector(network, spec.to.as_deref())?,
+            protocol: protocol as i32,
+            ports,
         })
     }
 
@@ -506,17 +532,7 @@ impl Server {
             }
             Request::RuleAdd { network, from, to, protocol, ports } => {
                 let id = self.network(network.as_deref())?;
-                let protocol = parse_protocol(protocol.as_deref())?;
-                let ports = ports.as_deref().map(parse_ports).transpose()?.unwrap_or_default();
-                if !ports.is_empty() && !matches!(protocol, Protocol::Tcp | Protocol::Udp) {
-                    bail!("指定端口时，协议须为 tcp 或 udp");
-                }
-                let rule = Rule {
-                    from: self.selector(&id, from.as_deref())?,
-                    to: self.selector(&id, to.as_deref())?,
-                    protocol: protocol as i32,
-                    ports,
-                };
+                let rule = self.rule(&id, &api::RuleSpec { from, to, protocol, ports })?;
                 if self.view(&id)?.policy.rules.len() >= MAX_RULES {
                     bail!("规则不能超过 {MAX_RULES} 条");
                 }
@@ -531,6 +547,46 @@ impl Server {
                 node.set_policy(&id, |p| {
                     p.rules.remove(index - 1);
                 })?;
+            }
+            Request::Access { network, base, default_deny, rules } => {
+                let id = self.network(network.as_deref())?;
+                let current = self.view(&id)?.policy.version;
+                if base.is_some_and(|b| b != current) {
+                    bail!("访问规则刚被其他管理员修改过，请查看最新的规则后重试");
+                }
+                let rules = rules
+                    .map(|list| {
+                        if list.len() > MAX_RULES {
+                            bail!("规则不能超过 {MAX_RULES} 条");
+                        }
+                        list.iter().map(|r| self.rule(&id, r)).collect::<anyhow::Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                node.set_policy(&id, |p| {
+                    p.default_deny = default_deny.unwrap_or(p.default_deny);
+                    if let Some(rules) = rules {
+                        p.rules = rules;
+                    }
+                })?;
+            }
+            Request::Check { network, from, to, protocol, port } => {
+                let id = self.network(network.as_deref())?;
+                let view = self.view(&id)?;
+                let (from, to) = (self.device(&id, &from)?, self.device(&id, &to)?);
+                let protocol = match parse_protocol(Some(&protocol))? {
+                    Protocol::Any => bail!("请指定协议 tcp、udp 或 icmp"),
+                    p => p,
+                };
+                if protocol != Protocol::Icmp && port == 0 {
+                    bail!("请指定端口");
+                }
+                let (allowed, reason) = match ofl_node::acl::verdict(&view, &from, &to, protocol, port) {
+                    None => (false, "其中一台设备目前不是正式成员（可能已过期或被暂停）".into()),
+                    Some(Verdict::Open) => (true, "网络设为全部互通，设备之间可以互相访问".into()),
+                    Some(Verdict::Rule(i)) => (true, format!("第 {} 条规则放行", i + 1)),
+                    Some(Verdict::Denied) => (false, "网络设为按需开放，没有规则放行这项访问".into()),
+                };
+                return Ok(Response::Check { allowed, reason });
             }
             Request::ForwardAdd { network, device, port, local, bind } => {
                 let id = self.network(network.as_deref())?;
@@ -720,6 +776,7 @@ impl Server {
                 relay: relay_name(v.policy.relay).into(),
                 own_nodes_only: v.policy.own_nodes_only,
                 default_deny: v.policy.default_deny,
+                policy_version: v.policy.version,
                 rules: v.policy.rules.iter().map(|r| format_rule(v, r)).collect(),
                 broadcast: v.policy.broadcast,
                 broadcast_ports: v

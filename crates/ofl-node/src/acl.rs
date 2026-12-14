@@ -197,6 +197,45 @@ pub fn allows(rule: &Rule, from: &Member, to: &Member, p: &Packet) -> bool {
     protocol && port && selects(rule.from.as_ref(), from) && selects(rule.to.as_ref(), to)
 }
 
+/// 访问检查的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// 网络未设为默认拒绝。
+    Open,
+    /// 由该序号（从 0 开始）的规则放行。
+    Rule(usize),
+    Denied,
+}
+
+/// `from` 能否用该协议访问 `to` 的端口，供界面解释原因。两者须为成员，否则返回 `None`。
+pub fn verdict(
+    view: &View,
+    from: &PublicKey,
+    to: &PublicKey,
+    protocol: Protocol,
+    port: u16,
+) -> Option<Verdict> {
+    let (f, t) = (view.members.get(from)?, view.members.get(to)?);
+    if !view.policy.default_deny {
+        return Some(Verdict::Open);
+    }
+    let (protocol, ports) = match protocol {
+        Protocol::Udp => (UDP, Some((0, port))),
+        Protocol::Icmp => (ICMP, None),
+        _ => (TCP, Some((0, port))),
+    };
+    let p = Packet {
+        protocol,
+        src: f.ipv6.into(),
+        dst: t.ipv6.into(),
+        ports,
+        icmp_error: false,
+        fragment: false,
+    };
+    let found = view.policy.rules.iter().position(|r| allows(r, f, t, &p));
+    Some(found.map_or(Verdict::Denied, Verdict::Rule))
+}
+
 /// 端口转发等不经过 IP 包的访问，按一个 TCP 包检查。
 pub fn allows_tcp(view: &View, from: &PublicKey, to: &PublicKey, port: u16) -> bool {
     if !view.policy.default_deny {

@@ -149,3 +149,66 @@ textarea { resize: vertical; min-height: 80px; word-break: break-all; }
 
 .qr { align-self: center; background: #fff; padding: 4px; border-radius: 6px; line-height: 0; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* 侧栏中的“本机”与网络列表分开 */
+nav button.local { margin-top: 8px; border-top: 1px solid var(--line); border-radius: 0 0 6px 6px; padding-top: 10px; }
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 12px 0 4px; }
+.tabs button {
+  background: none;
+  color: var(--muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 12px;
+}
+.tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+
+table.clickable tbody tr { cursor: pointer; }
+table.clickable tbody tr:hover { background: var(--bg); }
+
+.tag {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0 7px;
+  margin-left: 6px;
+}
+
+td.end { justify-content: flex-end; }
+button.link.back { padding: 0; margin-top: 8px; }
+button.link.danger-text { color: var(--bad); }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; word-break: break-all; }
+
+.choice, .card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 8px;
+}
+.choice { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.choice.active { border-color: var(--accent); }
+.card { display: flex; flex-direction: column; gap: 10px; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.stack { display: flex; flex-direction: column; gap: 6px; }
+.result p { margin: 0 0 6px; }
+
+select, input[type=text] { min-width: 0; }
+select {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+.row input[type=text] { flex: 1; }
+
+[hidden] { display: none !important; }

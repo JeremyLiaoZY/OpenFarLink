@@ -133,6 +133,25 @@ pub enum Request {
         network: Option<String>,
         index: usize,
     },
+    /// 一次修改访问模式和全部规则，供界面使用。`base` 为界面所见的策略版本，
+    /// 期间有人改过策略时拒绝，以免覆盖他人的修改。
+    Access {
+        network: Option<String>,
+        base: Option<u64>,
+        default_deny: Option<bool>,
+        /// 替换全部规则，省略时不变。
+        rules: Option<Vec<RuleSpec>>,
+    },
+    /// 检查一台设备能否访问另一台设备的服务。
+    Check {
+        network: Option<String>,
+        from: String,
+        to: String,
+        /// `tcp`、`udp` 或 `icmp`。
+        protocol: String,
+        #[serde(default)]
+        port: u16,
+    },
     /// 在本机 `bind:local` 上监听，连接转发到设备的 `port` 端口。
     ForwardAdd {
         network: Option<String>,
@@ -167,6 +186,16 @@ pub enum Response {
     Link { link: String },
     Joined { network: String, waiting: bool, fingerprint: String },
     Settings { settings: serde_json::Value },
+    Check { allowed: bool, reason: String },
+}
+
+/// 一条规则，各项格式同 `RuleAdd`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuleSpec {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub protocol: Option<String>,
+    pub ports: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -217,6 +246,9 @@ pub struct Network {
     pub default_deny: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// 策略版本，修改访问规则时作为 `Access` 的 `base`。
+    #[serde(default)]
+    pub policy_version: u64,
     #[serde(default)]
     pub broadcast: bool,
     #[serde(default)]
@@ -230,6 +262,11 @@ pub struct Rule {
     pub to: String,
     pub protocol: String,
     pub ports: String,
+    /// 可直接用于 `RuleSpec` 的写法：空表示任意设备，`@标签` 表示归属，其余为设备 ID。
+    #[serde(default)]
+    pub from_key: String,
+    #[serde(default)]
+    pub to_key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
