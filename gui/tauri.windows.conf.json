@@ -5,7 +5,9 @@
     "targets": ["nsis"],
     "resources": {
       "../target/release/ofld.exe": "ofld.exe",
-      "../target/release/ofl.exe": "ofl.exe"
+      "../target/release/ofl.exe": "ofl.exe",
+      "../target/release/wintun.dll": "wintun.dll",
+      "../target/release/wintun-LICENSE.txt": "wintun-LICENSE.txt"
     },
     "windows": {
       "nsis": {

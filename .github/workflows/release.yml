@@ -1,0 +1,127 @@
+# 发布：推送 v 开头的标签时构建各平台的程序，创建 GitHub Release 草稿，并发布容器镜像。
+# 草稿须由维护者检查后手动发布。手动触发时只构建，产物可在运行页面下载，不创建草稿也不发布镜像。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        # 标签须与 Cargo.toml 和 tauri.conf.json 中的版本一致
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          gui=$(grep -m1 '"version"' gui/tauri.conf.json | cut -d'"' -f4)
+          [ "$version" = "$gui" ] || { echo "Cargo.toml 为 $version，tauri.conf.json 为 $gui"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "标签 $GITHUB_REF_NAME 与版本 $version 不一致"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      # 限定 glibc 2.17，使较旧的发行版也能运行
+      - run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+          rustup target add ${{ matrix.arch }}-unknown-linux-gnu
+      - run: cargo zigbuild --release --locked --target ${{ matrix.arch }}-unknown-linux-gnu.2.17 -p ofl-daemon -p ofl-cli
+      - run: |
+          name=openfarlink-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
+          mkdir "$name"
+          cp target/${{ matrix.arch }}-unknown-linux-gnu/release/{ofld,ofl} LICENSE-MIT LICENSE-APACHE "$name"/
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: openfarlink-*.tar.gz
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p ofl-daemon -p ofl-cli
+      # Wintun 原样作为单独文件随程序分发，见 scripts/wintun.py
+      - run: python scripts/wintun.py target/release
+      - run: cargo install tauri-cli --version "^2" --locked
+      - run: cargo tauri build
+        working-directory: gui
+      - shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          $name = "openfarlink-$v-windows-x86_64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/ofld.exe, target/release/ofl.exe, target/release/wintun.dll, target/release/wintun-LICENSE.txt, LICENSE-MIT, LICENSE-APACHE $name
+          Compress-Archive $name "$name.zip"
+          Copy-Item "target/gui/release/bundle/nsis/OpenFarLink_${v}_x64-setup.exe" "OpenFarLink-$v-windows-x86_64-setup.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            openfarlink-*.zip
+            OpenFarLink-*-setup.exe
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # 更新说明取自 CHANGELOG.md 中对应版本的一节
+      - run: |
+          awk -v v="## v${{ needs.version.outputs.version }}" \
+            '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "CHANGELOG.md 中没有 v${{ needs.version.outputs.version }} 的说明"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" out/* --draft --title "$GITHUB_REF_NAME" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  docker:
+    if: github.ref_type == 'tag'
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openfarlink
+          docker build -f docker/Dockerfile -t "$image:${{ needs.version.outputs.version }}" -t "$image:latest" .
+          docker push --all-tags "$image"

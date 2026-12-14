@@ -174,9 +174,12 @@ mod windows {
         std::fs::create_dir_all(&dir)?;
         let program = dir.join("ofld.exe");
         copy_program(&current, &program)?;
-        let cli = current.with_file_name("ofl.exe");
-        if cli.exists() {
-            copy_program(&cli, &dir.join("ofl.exe"))?;
+        // 命令行和 Wintun 与服务程序放在一起
+        for name in ["ofl.exe", "wintun.dll", "wintun-LICENSE.txt"] {
+            let file = current.with_file_name(name);
+            if file.exists() {
+                copy_program(&file, &dir.join(name))?;
+            }
         }
         protect(&platform::state_dir())?;
 

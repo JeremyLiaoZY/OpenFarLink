@@ -15,6 +15,5 @@ workspace = true
 idna.workspace = true
 tun-rs.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-# 内嵌 Wintun，发布前需确认再分发条款
-tun-rs = { workspace = true, features = ["wintun-embed"] }
+# Windows 版不内嵌 Wintun：按其许可证，wintun.dll 原样作为单独文件随程序分发，
+# 放在 ofld.exe 所在目录，见 scripts/wintun.py

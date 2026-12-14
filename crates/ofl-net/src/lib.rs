@@ -33,7 +33,7 @@ impl VirtualNic {
         }
         // 同一台机器可能有其他默认路由，较高的跃点数避免影响它们
         #[cfg(windows)]
-        let b = b.metric(50).device_guid(u128::from_be_bytes(guid));
+        let b = b.metric(50).device_guid(u128::from_be_bytes(guid)).wintun_file(wintun_path()?);
         #[cfg(not(windows))]
         let _ = guid;
         Ok(Self { dev: b.build_async()? })
@@ -51,6 +51,16 @@ impl VirtualNic {
     pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
         self.dev.send(packet).await.map(|_| ())
     }
+}
+
+/// wintun.dll 与程序放在同一目录。使用完整路径，不按系统的搜索顺序查找，避免加载到他处的同名文件。
+#[cfg(windows)]
+fn wintun_path() -> io::Result<String> {
+    let path = std::env::current_exe()?.with_file_name("wintun.dll");
+    if !path.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("找不到 {}", path.display())));
+    }
+    path.into_os_string().into_string().map_err(|_| io::Error::other("路径无效"))
 }
 
 /// 读取 IP 包的源地址和目标地址。格式不完整时返回 `None`。

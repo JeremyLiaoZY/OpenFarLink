@@ -15,10 +15,11 @@ cargo build --release
 
 ## Windows 安装程序
 
-安装程序同时包含界面、后台服务 `ofld.exe` 和命令行 `ofl.exe`。先在仓库根目录构建后两者，再打包：
+安装程序同时包含界面、后台服务 `ofld.exe`、命令行 `ofl.exe` 和 Wintun。先在仓库根目录构建后两者，把 Wintun 放到同一目录，再打包：
 
 ```text
 cargo build --release -p ofl-daemon -p ofl-cli
+python scripts/wintun.py target/release
 cd gui
 cargo tauri build
 ```

@@ -859,6 +859,8 @@ def reach_classes(bins):
         "d": home(4, "varying", filtering="address"),
     }
     expect = {"a": "open", "b": "introducible", "c": "closed", "d": "closed"}
+    # 只当第三方的设备。两台设备互相回连过后就不能再为对方作证，设备太少时重查会找不到第三方
+    devices.update({n: home(5 + i) for i, n in enumerate("efg")})
     helping = {n: {"assist_strangers": True, "assist_notified": True} for n in devices}
     with Lab(bins, public=public, settings=helping, args={"p0": ["--publish-after", "0"]}, **devices) as lab:
         seed = lab.node("p0", password="")
@@ -866,13 +868,20 @@ def reach_classes(bins):
             lab.ofl(n, "set", "seeds", seed)
         lab.until("连上节点", 30, lambda: all(
             any(x["connected"] for x in lab.status(n)["nodes"]) for n in devices))
-        # 先连上的设备检查时还没有第三方可用，改动设置促使重新检查
-        for n in devices:
-            lab.ofl(n, "set", "relay-members", "off")
 
         def classes():
-            return {n: lab.status(n)["assist"]["class"] for n in devices}
-        lab.until("判断出类别", 90, lambda: classes() == expect)
+            return {n: lab.status(n)["assist"]["class"] for n in expect}
+        # 先连上的设备检查时还没有第三方可用，改动设置促使类别不符的设备重新检查
+        for round in range(3):
+            for n, c in classes().items():
+                if c != expect[n]:
+                    lab.ofl(n, "set", "relay-members", "on" if round % 2 else "off")
+            try:
+                lab.until("判断出类别", 40, lambda: classes() == expect)
+                break
+            except AssertionError:
+                if round == 2:
+                    raise
         print(f"  {classes()}")
         assert lab.status("b")["assist"]["reachable"] is False, "只按地址过滤的设备不应作为公共节点"
 

@@ -428,6 +428,8 @@ const EN = {
   "无法写入密钥 {0}": "Cannot write key {0}",
   "{0} 的内容无法识别": "The contents of {0} are not recognised",
   "无法写入 {0}": "Cannot write {0}",
+  "找不到 {0}": "Cannot find {0}",
+  "路径无效": "Invalid path",
   "无法读取 {0}": "Cannot read {0}",
   "{0} 格式有误": "{0} is malformed",
   "绑定 UDP 端口失败": "Failed to bind the UDP port",
