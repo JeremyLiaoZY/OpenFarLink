@@ -163,7 +163,7 @@ mod tests {
         let addr = (std::net::Ipv4Addr::new(127, 0, 0, 2), listener.mux.socket_addr(0).unwrap().port());
         let route = Route::Direct { sock: 0, addr: addr.into() };
         let connect = dialer.connect(&client, route, server.public(), b"test");
-        let accept = async { listener.accept().await.unwrap().await };
+        let accept = async { listener.accept().await.unwrap().complete().await };
         let (connected, accepted) = tokio::join!(connect, accept);
         connected.unwrap();
         accepted.unwrap();
