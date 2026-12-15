@@ -745,12 +745,6 @@ impl Server {
         let networks: Vec<_> = node.networks().each(|id, n| {
             let v = &n.view;
             let name = v.genesis.as_ref().map(|g| g.name.clone()).unwrap_or_default();
-            if n.root().is_some() {
-                notices.push(format!(
-                    "网络“{name}”的恢复短语尚未确认备份，目前仍保存在本机。\
-                     用 ofl phrase 查看并抄写后，运行 ofl confirm-backup"
-                ));
-            }
             match v.standing(&me) {
                 Standing::Member => {}
                 Standing::Revoked => notices.push(format!("本机已被移出网络“{name}”")),
@@ -855,6 +849,7 @@ impl Server {
                 own_nodes_only: v.policy.own_nodes_only,
                 default_deny: v.policy.default_deny,
                 policy_version: v.policy.version,
+                backup_pending: n.root().is_some(),
                 shared_subnets: settings.shared_subnets.get(&id.to_string()).cloned().unwrap_or_default(),
                 rules: v.policy.rules.iter().map(|r| format_rule(v, r)).collect(),
                 broadcast: v.policy.broadcast,

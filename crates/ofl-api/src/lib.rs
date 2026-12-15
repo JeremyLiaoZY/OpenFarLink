@@ -310,6 +310,9 @@ pub struct Network {
     /// 策略版本，修改访问规则时作为 `Access` 的 `base`。
     #[serde(default)]
     pub policy_version: u64,
+    /// 恢复短语仍保存在本机、用户尚未确认备份。
+    #[serde(default)]
+    pub backup_pending: bool,
     #[serde(default)]
     pub broadcast: bool,
     #[serde(default)]

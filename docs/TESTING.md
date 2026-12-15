@@ -44,6 +44,7 @@ sudo python3 tests/netsim/netsim.py target/release
 | `idle_mapping` | NAT 很快清除空闲映射时保持连接 |
 | `steady` | 网络正常时，空闲和低流量下不误判中断 |
 | `names` | 用设备名查询其他设备的虚拟地址 |
+| `recovery_backup` | `ofl backup` 显示恢复短语，输错时要求重新输入，核对一致后从本机删除 |
 | `access_rules` | 默认拒绝时只放行规则允许的访问，本机发起连接的回包不受影响 |
 | `subnet_routes` | 经发布设备访问其局域网中没有安装客户端的设备。主机没有 nft 和 iptables 时，只检查包能到达，不检查源地址转换 |
 | `port_forward` | 本机端口经 QUIC 流转发到对方，并受访问规则约束 |
@@ -106,7 +107,7 @@ ofl node add <节点 ID>@<公网 IP>:27272#<口令>
 ofl invite
 ```
 
-`create` 会显示 24 个单词的恢复短语，请离线抄写，再用 `ofl confirm-backup` 确认。
+`create` 会显示 24 个单词的恢复短语，请离线抄写，再用 `ofl confirm-backup` 确认；也可以用 `ofl backup` 查看并核对。
 
 ### 3. 其他设备
 

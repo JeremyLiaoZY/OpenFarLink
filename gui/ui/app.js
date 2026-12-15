@@ -21,6 +21,8 @@ function savedLang() {
 // 预览用的示例数据
 let sample = null;
 let checkerCache = null;
+// 用户选择“稍后提醒”的网络，本次运行中不再提示备份恢复短语
+const backupLater = new Set();
 
 // 在浏览器中直接打开时（没有 Tauri）显示示例数据，便于调整界面
 async function invoke(command, args) {
@@ -337,14 +339,14 @@ function createNetwork() {
     buttons(cancelButton(), submit(T("创建"), async () => {
       const r = await api({ cmd: "create", name: name.value.trim(), range: null });
       view = { page: "network", net: r.network, tab: "devices", device: null };
-      showPhrase(r.phrase);
+      showPhrase(r.network, r.phrase);
       return false;
     })),
   );
   name.focus();
 }
 
-function showPhrase(phrase) {
+function showPhrase(network, phrase) {
   const words = phrase.split(" ").map((w, i) => h("span", { "data-n": i + 1 }, w));
   openDialog(
     h("h3", {}, T("恢复短语")),
@@ -352,10 +354,54 @@ function showPhrase(phrase) {
     h("div", { class: "phrase" }, words),
     h("p", { class: "warn" },
       T("丢失后无法找回，也无法再任命或撤销管理员；拿到它的人可以控制整个网络。")),
-    h("p", { class: "sub" },
-      T("抄写完成后，以管理员身份运行 ofl confirm-backup，从本机删除它。")),
-    buttons(h("button", { type: "button", onclick: closeDialog }, T("我已抄写"))),
+    buttons(
+      h("button", { type: "button", class: "secondary", onclick: () => { backupLater.add(network); closeDialog(); } }, T("稍后再抄")),
+      h("button", { type: "button", onclick: () => confirmBackup(network) }, T("我已抄写，去核对"))),
   );
+}
+
+// 输入抄写的恢复短语核对，一致后从本机删除
+function confirmBackup(network, intro) {
+  const net = status && status.networks.find((n) => n.id === network);
+  const input = h("textarea", { rows: "3", spellcheck: "false", autocomplete: "off", placeholder: T("24 个英文单词，以空格分隔") });
+  openDialog(
+    h("h3", {}, T("核对恢复短语")),
+    intro || null,
+    h("label", {}, T("对照纸上抄写的内容输入"), input),
+    h("p", { class: "sub" }, T("核对无误后，恢复短语将从本机删除，以后只能凭你抄写的这份任命或撤销管理员。")),
+    errorLine(),
+    buttons(cancelButton(T("稍后")), submit(T("确认备份"), async () => {
+      const phrase = input.value.trim().toLowerCase().split(/\s+/).join(" ");
+      await api({ cmd: "confirm-backup", network, phrase });
+      backupLater.delete(network);
+      openDialog(
+        h("h3", {}, T("备份已确认")),
+        h("p", {}, T("网络“{0}”的恢复短语已从本机删除。", net ? net.name : "")),
+        h("p", { class: "sub" }, T("建议再任命一台设备为管理员，以防本机丢失。")),
+        buttons(h("button", { type: "button", onclick: closeDialog }, T("好"))));
+      return false;
+    })),
+  );
+  input.focus();
+}
+
+// 恢复短语只能由管理员查看：Windows 上在请求管理员确认后的新窗口中显示
+function backupDialog(net) {
+  const show = async () => {
+    try {
+      if (!tauri) throw new Error(T("预览模式不能执行此操作"));
+      await tauri.core.invoke("backup_phrase", { network: net.id });
+    } catch (e) {
+      if (String(e.message || e) !== "CANCELLED") showDialogError(e);
+    }
+  };
+  confirmBackup(net.id, [
+    h("p", {}, T("网络“{0}”的恢复短语还保存在本机，尚未确认备份。", net.name)),
+    h("div", { class: "setting" },
+      h("div", { class: "text" }, h("strong", {}, T("还没有抄写？")),
+        h("p", { class: "sub" }, T("查看恢复短语需要管理员权限，将在新窗口中显示，并在其中完成核对。"))),
+      h("button", { type: "button", class: "secondary", onclick: show }, T("查看恢复短语"))),
+  ]);
 }
 
 // 与后台的判断一致：10 位数字，其间可有空格和连字符
@@ -726,6 +772,13 @@ function renderBanner() {
   const items = [];
   if (lastError) items.push(h("div", { class: "notice error" }, lastError));
   if (status) {
+    for (const net of status.networks.filter((n) => n.backup_pending && !backupLater.has(n.id))) {
+      items.push(h("div", { class: "notice" },
+        h("span", {}, T("网络“{0}”的恢复短语还没有备份。丢失本机后，将无法再任命或撤销管理员。", net.name)),
+        h("span", { class: "row" },
+          h("button", { class: "link", onclick: () => backupDialog(net) }, T("备份")),
+          h("button", { class: "link", onclick: () => { backupLater.add(net.id); renderBanner(); } }, T("稍后提醒")))));
+    }
     for (const n of status.notices) items.push(h("div", { class: "notice" }, TB(n)));
     if (status.assist.notice_needed) {
       items.push(h("div", { class: "notice" },
@@ -1478,7 +1531,7 @@ function demoStatus() {
     networks: [{
       id: "demo", name: "家里", range: "10.60.56.0/24", admin: true, standing: "member", interface: "ofl-demo",
       domain: "home.ofl.internal", invites: [], nodes: [], relay: "any", own_nodes_only: false,
-      default_deny: true, broadcast: false, broadcast_ports: [], policy_version: 3, shared_subnets: [],
+      default_deny: true, broadcast: false, broadcast_ports: [], policy_version: 3, shared_subnets: [], backup_pending: true,
       rules: [
         { from: "@小王", to: "nas", protocol: "tcp", ports: "445", from_key: "@小王", to_key: members[1].id },
         { from: "*", to: "*", protocol: "icmp", ports: "全部", from_key: "", to_key: "" },

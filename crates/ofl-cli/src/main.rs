@@ -131,6 +131,12 @@ enum Command {
     Phrase,
     /// 确认已备份恢复短语，并从本机删除
     ConfirmBackup,
+    /// 显示恢复短语，抄写后输入核对，确认备份并从本机删除
+    Backup {
+        /// 结束后等待按回车，供图形界面在新窗口中运行
+        #[arg(long, hide = true)]
+        pause: bool,
+    },
     /// 显示本机设置
     Settings,
     /// 修改本机设置，例如 ofl set relay-members on
@@ -498,6 +504,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                            任命或撤销管理员时需要它，建议再任命一台设备为管理员，以防本机丢失";
             client.done(Request::ConfirmBackup { network, phrase }, message)?;
         }
+        Command::Backup { pause } => {
+            let result = backup(&client, network);
+            if !pause {
+                return result;
+            }
+            if let Err(e) = &result {
+                eprintln!("错误：{e:#}");
+            }
+            eprint!("\n按回车关闭窗口");
+            io::stderr().flush()?;
+            io::stdin().read_line(&mut String::new())?;
+            std::process::exit(i32::from(result.is_err()));
+        }
         Command::Settings => {
             let Response::Settings { settings } = client.call(&Request::Settings)? else {
                 bail!("后台服务的回复不符合预期");
@@ -544,19 +563,61 @@ fn print_forward(f: &ofl_api::Forward) {
     println!("  {} → {}:{}（网络 {}）{error}", f.listen, f.device, f.port, f.network);
 }
 
-fn print_phrase(phrase: &str) {
+/// 显示恢复短语，抄写后清屏，再让用户输入核对。
+fn backup(client: &Client, network: Option<String>) -> anyhow::Result<()> {
+    let request = Request::Phrase { network: network.clone() };
+    let Response::Phrase { phrase } = client.call(&request)? else {
+        bail!("后台服务的回复不符合预期");
+    };
     println!("\n恢复短语（24 个单词）：\n");
+    print_words(&phrase);
+    println!(
+        "\n请抄写在纸上并妥善保管，不要截图或存到网盘。\n\
+         · 丢失后无法找回，也无法再任命或撤销管理员\n\
+         · 拿到它的人可以控制整个网络"
+    );
+    eprint!("\n抄写完成后按回车，屏幕将清空，再输入一遍以核对");
+    io::stderr().flush()?;
+    io::stdin().read_line(&mut String::new())?;
+    clear_screen();
+    loop {
+        let typed = read_phrase()?;
+        if typed.to_lowercase() == phrase {
+            break;
+        }
+        eprintln!("与恢复短语不一致，请对照抄写的内容检查后重新输入");
+    }
+    let message = "备份已确认，恢复短语已从本机删除。\n\
+                   任命或撤销管理员时需要它，建议再任命一台设备为管理员，以防本机丢失";
+    client.done(Request::ConfirmBackup { network, phrase }, message)
+}
+
+fn clear_screen() {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("cmd").args(["/c", "cls"]).status();
+    } else {
+        print!("\x1b[2J\x1b[3J\x1b[H");
+        let _ = io::stdout().flush();
+    }
+}
+
+fn print_words(phrase: &str) {
     let words: Vec<_> = phrase.split(' ').collect();
     for (i, row) in words.chunks(6).enumerate() {
         let row: Vec<_> =
             row.iter().enumerate().map(|(j, w)| format!("{:2}. {w:<9}", i * 6 + j + 1)).collect();
         println!("  {}", row.join(" ").trim_end());
     }
+}
+
+fn print_phrase(phrase: &str) {
+    println!("\n恢复短语（24 个单词）：\n");
+    print_words(phrase);
     println!(
         "\n请抄写在纸上并妥善保管，不要截图或存到网盘。\n\
          · 丢失后无法找回，也无法再任命或撤销管理员\n\
          · 拿到它的人可以控制整个网络\n\
-         抄写完成后，运行 ofl confirm-backup，从本机删除它。"
+         抄写完成后，运行 ofl confirm-backup 核对，并从本机删除它。"
     );
 }
 
@@ -804,8 +865,12 @@ fn print_status(s: &Status) {
         let relay = if a.relay_members { "已开启" } else { "未开启" };
         println!("  为自己人协调：{} 台，转发{relay}，{} 条转发中", a.trusted, a.relays);
     }
-    if !s.notices.is_empty() {
+    let backups = s.networks.iter().filter(|n| n.backup_pending).map(|n| {
+        format!("网络“{}”的恢复短语尚未确认备份，目前仍保存在本机。请运行 ofl backup", n.name)
+    });
+    let notices: Vec<_> = backups.chain(s.notices.iter().cloned()).collect();
+    if !notices.is_empty() {
         println!("\n请注意");
-        s.notices.iter().for_each(|n| println!("  · {n}"));
+        notices.iter().for_each(|n| println!("  · {n}"));
     }
 }

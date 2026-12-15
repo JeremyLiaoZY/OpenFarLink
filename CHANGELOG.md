@@ -6,6 +6,10 @@
 
 - 配对短码：新设备在手边时，在管理员设备上生成 10 位数字，在新设备上输入即可加入，无需核对指纹。经种子节点或局域网交换消息，没有任何节点时也能在局域网中完成。
 - Pairing codes: when the new device is at hand, create a 10-digit code on an administrator's device and enter it on the new one to join, with no fingerprint to check. Messages go through seed nodes or the local network, so it also works on a LAN with no nodes at all.
+- 备份恢复短语：界面中可直接输入核对并确认备份，提醒可以暂时关闭；新增 `ofl backup`，显示恢复短语后清屏，再输入一遍核对。确认备份不再需要管理员权限，因为须提供恢复短语本身。
+- Backing up the recovery phrase: the GUI can check and confirm the backup directly, and the reminder can be put off for now. New `ofl backup` shows the phrase, clears the screen and asks you to type it back. Confirming no longer needs administrator rights, since it requires the phrase itself.
+- 重新设计桌面界面的布局。
+- Redesigned the desktop interface layout.
 
 ## v0.1.0
 

@@ -1032,6 +1032,23 @@ def names(bins):
         print(f"  {name} → {lab.ip('b')}")
 
 
+def recovery_backup(bins):
+    """ofl backup：显示恢复短语，输错时要求重新输入，核对一致后从本机删除。"""
+    with Lab(bins, a=home(1)) as lab:
+        lab.ofl("a", "create", "homenet")
+        assert lab.status("a")["networks"][0]["backup_pending"]
+        phrase = lab.ofl("a", "phrase")
+        words = re.findall(r"\d+\. ([a-z]+)", phrase)
+        assert len(words) == 24, phrase
+        wrong = " ".join(words[1:] + words[:1])
+        out = lab.ofl("a", "backup", stdin="\n" + wrong + "\n" + " ".join(words).upper() + "\n")
+        assert "备份已确认" in out, out
+        assert not lab.status("a")["networks"][0]["backup_pending"]
+        err = lab.ofl("a", "phrase", ok=False)
+        assert "没有保存" in err, err
+        print("  输错一次后重新输入，确认后本机不再保存恢复短语")
+
+
 def access_rules(bins):
     """默认拒绝时，只放行规则允许的访问；本机发起的连接的回包不受影响。"""
     with Lab(bins, a=home(1), b=home(2)) as lab:
@@ -1153,7 +1170,7 @@ SCENARIOS = {f.__name__: f for f in (
     introduced_relay,
     callback_retry, pair_code, pair_code_lan,
     switch_network, sleeping,
-    small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
+    small_mtu, private, restart, idle_mapping, steady, names, recovery_backup, access_rules, subnet_routes, port_forward, broadcast)}
 
 
 def main():

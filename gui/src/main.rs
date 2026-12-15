@@ -68,7 +68,7 @@ async fn set_setting(key: String, value: String) -> Result<(), String> {
         let request = Request::Set { key: key.clone(), value: value.clone() };
         match send(&request)? {
             Response::Error { message } if cfg!(windows) && message.contains("管理员") => {
-                elevated_set(&key, &value)
+                elevated(&["set", &key, &value], false)
             }
             Response::Error { message } => Err(message),
             _ => Ok(()),
@@ -78,9 +78,23 @@ async fn set_setting(key: String, value: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// 以管理员身份运行已安装的 ofl.exe。键和值已检查只含字母和数字。
+/// 在以管理员身份运行的新窗口中显示恢复短语，引导用户抄写并核对（`ofl backup`）。
+#[tauri::command]
+async fn backup_phrase(network: String) -> Result<(), String> {
+    if network.is_empty() || !network.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(tr("无效的网络", "Invalid network"));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        elevated(&["--network", &network, "backup", "--pause"], true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 以管理员身份运行已安装的 ofl.exe。参数已检查只含字母、数字和连字符。
+/// `window` 为真时在新窗口中运行，不等待结束；否则隐藏窗口并等待结果。
 #[cfg(windows)]
-fn elevated_set(key: &str, value: &str) -> Result<(), String> {
+fn elevated(args: &[&str], window: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     // 使用 ofld install 安装到 Program Files 的副本，普通用户无法改写
     let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
@@ -92,10 +106,19 @@ fn elevated_set(key: &str, value: &str) -> Result<(), String> {
         ));
     }
     let path = cli.display().to_string().replace('\'', "''");
-    let script = format!(
-        "try {{ $p = Start-Process -FilePath '{path}' -ArgumentList 'set','{key}','{value}' \
-         -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}"
-    );
+    let args: Vec<_> = args.iter().map(|a| format!("'{a}'")).collect();
+    let args = args.join(",");
+    let script = if window {
+        format!(
+            "try {{ Start-Process -FilePath '{path}' -ArgumentList {args} -Verb RunAs; exit 0 }} \
+             catch {{ exit 1223 }}"
+        )
+    } else {
+        format!(
+            "try {{ $p = Start-Process -FilePath '{path}' -ArgumentList {args} -Verb RunAs \
+             -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}"
+        )
+    };
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -113,7 +136,13 @@ fn elevated_set(key: &str, value: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn elevated_set(_: &str, _: &str) -> Result<(), String> {
+fn elevated(args: &[&str], _: bool) -> Result<(), String> {
+    if args.contains(&"backup") {
+        return Err(tr(
+            "请在终端中运行 sudo ofl backup 查看恢复短语",
+            "Run sudo ofl backup in a terminal to view the recovery phrase",
+        ));
+    }
     Err(tr("此操作需要管理员权限", "This needs administrator rights"))
 }
 
@@ -209,7 +238,7 @@ fn tray_text() -> String {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![call, qr, set_setting, set_lang])
+        .invoke_handler(tauri::generate_handler![call, qr, set_setting, set_lang, backup_phrase])
         .setup(|app| {
             let tray = tray(app.handle())?;
             // 开机自动启动时只在托盘中运行

@@ -125,11 +125,12 @@ pub fn group_id(name: &str) -> Option<u32> {
 pub const ASSIST_SETTINGS: &[&str] =
     &["assist_strangers", "relay_strangers", "relay_members", "relay_monthly_mb"];
 
-/// 需要以管理员身份运行的请求：涉及恢复短语、管理员任免、本机设置，或向局域网开放端口。
+/// 需要以管理员身份运行的请求：查看恢复短语、管理员任免、本机设置，或向局域网开放端口。
+/// 确认备份须提供恢复短语本身，因此普通用户也可以进行。
 pub fn requires_admin(request: &ofl_api::Request) -> bool {
     use ofl_api::Request::*;
     match request {
-        Phrase { .. } | ConfirmBackup { .. } | AdminAdd { .. } | AdminRevoke { .. } | Settings => true,
+        Phrase { .. } | AdminAdd { .. } | AdminRevoke { .. } | Settings => true,
         Set { key, .. } => !(cfg!(unix) && ASSIST_SETTINGS.contains(&key.replace('-', "_").as_str())),
         NodeAdd { local, .. } | NodeRemove { local, .. } => *local,
         ForwardAdd { bind, .. } => bind
@@ -148,6 +149,7 @@ mod tests {
     #[test]
     fn sensitive_requests() {
         assert!(requires_admin(&Request::Phrase { network: None }));
+        assert!(!requires_admin(&Request::ConfirmBackup { network: None, phrase: String::new() }));
         assert!(requires_admin(&Request::Settings));
         assert!(!requires_admin(&Request::Status));
         let forward = |bind: Option<&str>| Request::ForwardAdd {
