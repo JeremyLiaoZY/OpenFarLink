@@ -865,9 +865,11 @@ fn print_status(s: &Status) {
         let relay = if a.relay_members { "已开启" } else { "未开启" };
         println!("  为自己人协调：{} 台，转发{relay}，{} 条转发中", a.trusted, a.relays);
     }
-    let backups = s.networks.iter().filter(|n| n.backup_pending).map(|n| {
-        format!("网络“{}”的恢复短语尚未确认备份，目前仍保存在本机。请运行 ofl backup", n.name)
-    });
+    let backups = s
+        .networks
+        .iter()
+        .filter(|n| n.backup_pending)
+        .map(|n| format!("网络“{}”的恢复短语尚未确认备份，目前仍保存在本机。请运行 ofl backup", n.name));
     let notices: Vec<_> = backups.chain(s.notices.iter().cloned()).collect();
     if !notices.is_empty() {
         println!("\n请注意");
