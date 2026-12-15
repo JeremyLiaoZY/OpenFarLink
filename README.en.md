@@ -144,6 +144,8 @@ ofl join "<invite link>"     # on the new device
 ofl approve <fingerprint>    # on the first device
 ```
 
+If the new device is right next to you, it's simpler: run `ofl invite --code` on the first device to show a 10-digit pairing code, then run `ofl join <code>` on the new device. No fingerprint check is needed. The two devices must be on the same local network, or both able to reach public nodes.
+
 `ofl status` shows every device's virtual IP, name and current path (direct, relayed and through whom). The desktop app offers the same operations.
 
 Other things to try:

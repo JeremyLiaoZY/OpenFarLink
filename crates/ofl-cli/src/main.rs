@@ -41,8 +41,11 @@ enum Command {
         #[arg(long)]
         range: Option<String>,
     },
-    /// 生成邀请链接
+    /// 生成邀请链接，或用 --code 生成配对短码
     Invite {
+        /// 生成配对短码：新设备在手边时，输入 10 位数字即可加入，无需核对指纹
+        #[arg(long, conflicts_with_all = ["preauthorized", "hours", "name", "owner", "ip"])]
+        code: bool,
         /// 预先授权：对方无需批准即可加入。持有链接的人都能使用，请妥善传递
         #[arg(long)]
         preauthorized: bool,
@@ -61,8 +64,9 @@ enum Command {
     },
     /// 作废一个尚未使用的邀请
     RevokeInvite { invite: String },
-    /// 用邀请链接加入网络
+    /// 用邀请链接或配对短码加入网络
     Join {
+        /// 邀请链接，或管理员设备上显示的 10 位配对短码
         link: String,
         /// 不等待管理员批准
         #[arg(long)]
@@ -70,6 +74,8 @@ enum Command {
     },
     /// 取消尚未完成的加入申请
     CancelJoin { network: String },
+    /// 取消进行中的配对
+    CancelPair,
     /// 退出网络
     Leave { network: String },
     /// 批准加入申请。批准前请与对方核对指纹
@@ -336,7 +342,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             println!("网络已创建，ID 为 {network}");
             print_phrase(&phrase);
         }
-        Command::Invite { preauthorized, hours, name, owner, ip } => {
+        Command::Invite { code: true, .. } => pair_host(&client, network)?,
+        Command::Invite { code: false, preauthorized, hours, name, owner, ip } => {
             let request = Request::Invite { network, preauthorized, hours, name, owner, ipv4: ip };
             let Response::Link { link } = client.call(&request)? else {
                 bail!("后台服务的回复不符合预期");
@@ -353,6 +360,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Join { link, no_wait } => join(&client, link, no_wait)?,
         Command::CancelJoin { network } => client.done(Request::CancelJoin { network }, "申请已取消")?,
+        Command::CancelPair => client.done(Request::PairCancel, "配对已取消")?,
         Command::Leave { network } => client.done(Request::Leave { network }, "已退出网络")?,
         Command::Approve { device, name } => {
             client.done(Request::Approve { device, name }, "已批准，对方在线时会立即加入")?;
@@ -552,7 +560,49 @@ fn print_phrase(phrase: &str) {
     );
 }
 
+/// 生成配对短码，等待新设备输入。
+fn pair_host(client: &Client, network: Option<String>) -> anyhow::Result<()> {
+    let Response::Pair { code, expires } = client.call(&Request::PairStart { network })? else {
+        bail!("后台服务的回复不符合预期");
+    };
+    let minutes = expires.saturating_sub(unix_now()).div_ceil(60);
+    println!(
+        "配对短码：\n\n  {code}\n\n{minutes} 分钟内有效。在新设备上运行 ofl join {}，或在桌面程序中输入。",
+        code.replace(' ', "")
+    );
+    println!("只用于手边的设备，请勿发给他人。可按 Ctrl+C 退出等待，短码仍然有效。");
+    let detail = wait_pairing(client)?;
+    println!("已添加设备“{detail}”");
+    Ok(())
+}
+
+/// 等待配对结束，返回完成时的说明。
+fn wait_pairing(client: &Client) -> anyhow::Result<String> {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        match client.status()?.pairing {
+            Some(p) if p.state == "done" => return Ok(p.detail),
+            Some(p) if p.state == "failed" => bail!("配对失败：{}", p.detail),
+            Some(_) => {}
+            None => bail!("配对已取消"),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn join(client: &Client, link: String, no_wait: bool) -> anyhow::Result<()> {
+    if ofl_api::is_pair_code(&link) {
+        client.done(Request::PairJoin { code: link }, "正在寻找显示短码的设备……")?;
+        if no_wait {
+            return Ok(());
+        }
+        let network = wait_pairing(client)?;
+        println!("已加入网络“{network}”，用 ofl status 查看连接情况");
+        return Ok(());
+    }
     let Response::Joined { network, waiting, fingerprint } = client.call(&Request::Join { link })? else {
         bail!("后台服务的回复不符合预期");
     };
@@ -675,13 +725,19 @@ fn print_network(n: &Network) {
 fn print_status(s: &Status) {
     println!("本机 {}，指纹 {}", s.name, s.fingerprint);
     if s.networks.is_empty() && s.joins.is_empty() {
-        println!("\n尚未加入网络。用 ofl create <名称> 创建，或用 ofl join <邀请链接> 加入");
+        println!("\n尚未加入网络。用 ofl create <名称> 创建，或用 ofl join <邀请链接或配对短码> 加入");
     }
     s.networks.iter().for_each(print_network);
     for j in &s.joins {
         match &j.error {
             None => println!("\n正在等待管理员批准加入“{}”", j.name),
             Some(e) => println!("\n加入“{}”失败：{e}", j.name),
+        }
+    }
+    if let Some(p) = s.pairing.as_ref().filter(|p| p.state == "waiting") {
+        match &p.code {
+            Some(code) => println!("\n配对短码 {code} 正在等待新设备输入"),
+            None => println!("\n正在用配对短码寻找管理员设备"),
         }
     }
     println!("\n协助节点");

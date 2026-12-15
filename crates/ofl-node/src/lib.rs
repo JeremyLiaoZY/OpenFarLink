@@ -12,6 +12,7 @@ mod introduce;
 mod join;
 mod lan;
 pub mod network;
+pub mod pair;
 mod peer;
 mod portmap;
 mod punch;
@@ -193,6 +194,9 @@ pub(crate) struct Inner {
     callbacks: Mutex<std::collections::VecDeque<Instant>>,
     /// 最近应介绍向他人发放行包的时间，用于限制次数。
     knocks: Mutex<std::collections::VecDeque<Instant>>,
+    /// 进行中或刚结束的配对（设计文档 5.4）。
+    pairing: Mutex<Option<pair::Pairing>>,
+    pairing_changed: Notify,
     /// 从对方的转发方案中得知的介绍人（设计文档 6.12）。
     introducers: Mutex<HashMap<PublicKey, NodeRef>>,
     /// 网络环境每次变化时加一。
@@ -488,6 +492,8 @@ impl Node {
             callbacks: Mutex::default(),
             knocks: Mutex::default(),
             introducers: Mutex::default(),
+            pairing: Mutex::default(),
+            pairing_changed: Notify::new(),
             env: watch::Sender::new(0),
             collision: Arc::new(Semaphore::new(1)),
             postponed: Mutex::default(),
@@ -506,6 +512,7 @@ impl Node {
         }
         inner.spawn(homes::supervise(inner.clone()));
         inner.spawn(join::run(inner.clone()));
+        inner.spawn(pair::run(inner.clone()));
         inner.spawn(announce::run(inner.clone()));
         inner.spawn(environment::run(inner.clone()));
         // 只监听回环地址时，外部无法连入
@@ -764,6 +771,24 @@ impl Node {
 
     pub fn cancel_join(&self, network: &PublicKey) -> anyhow::Result<()> {
         self.inner.cancel_join(network)
+    }
+
+    /// 生成配对短码。返回显示用的短码和过期时间（Unix 秒）。
+    pub fn pair_host(&self, network: &PublicKey) -> anyhow::Result<(String, u64)> {
+        self.inner.pair_host(network)
+    }
+
+    /// 输入配对短码加入网络。结果见 [`Node::pairing`]。
+    pub fn pair_join(&self, code: &str) -> anyhow::Result<()> {
+        self.inner.pair_join(code, &self.settings().device_name)
+    }
+
+    pub fn cancel_pairing(&self) -> anyhow::Result<()> {
+        self.inner.cancel_pairing()
+    }
+
+    pub fn pairing(&self) -> Option<pair::PairStatus> {
+        self.inner.pairing_status()
     }
 
     pub fn leave(&self, network: &PublicKey) -> anyhow::Result<()> {

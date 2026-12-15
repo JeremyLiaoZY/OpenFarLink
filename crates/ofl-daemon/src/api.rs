@@ -17,6 +17,7 @@ use ofl_node::{
     InviteOptions, JoinState, Node,
     acl::Verdict,
     network::MemberChange,
+    pair::PairState,
     settings::{format_node, parse_node},
 };
 use ofl_transport::Route;
@@ -392,7 +393,9 @@ impl Server {
 
     fn execute(&self, request: Request) -> anyhow::Result<Response> {
         let node = &self.node;
-        if self.public_only && matches!(request, Request::Create { .. } | Request::Join { .. }) {
+        if self.public_only
+            && matches!(request, Request::Create { .. } | Request::Join { .. } | Request::PairJoin { .. })
+        {
             bail!("本机只作为公共节点运行（--public-only），不能加入网络");
         }
         match request {
@@ -446,6 +449,12 @@ impl Server {
                     fingerprint: node.id().fingerprint(),
                 });
             }
+            Request::PairStart { network } => {
+                let (code, expires) = node.pair_host(&self.network(network.as_deref())?)?;
+                return Ok(Response::Pair { code, expires });
+            }
+            Request::PairJoin { code } => node.pair_join(&code)?,
+            Request::PairCancel => node.cancel_pairing()?,
             Request::CancelJoin { network } => {
                 let joins = node.joins();
                 node.cancel_join(&find("申请", &network, joins.iter().map(|j| (j.0, j.1.as_str())))?)?;
@@ -877,6 +886,21 @@ impl Server {
                     },
                 })
                 .collect(),
+            pairing: node.pairing().map(|p| {
+                let (state, detail) = match p.state {
+                    PairState::Waiting => ("waiting", String::new()),
+                    PairState::Done(d) => ("done", d),
+                    PairState::Failed(e) => ("failed", e),
+                };
+                api::Pairing {
+                    host: p.host,
+                    code: p.code,
+                    network: p.network.map(|n| n.to_string()),
+                    expires: p.expires,
+                    state: state.into(),
+                    detail,
+                }
+            }),
             nodes: node
                 .helper_status()
                 .into_iter()

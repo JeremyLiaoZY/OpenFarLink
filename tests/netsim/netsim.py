@@ -809,6 +809,64 @@ def public_nodes(bins):
         assert nodes and all(n["relay"] for n in nodes), "公共节点应愿意转发"
 
 
+def show_code(lab, admin):
+    """在 admin 上生成配对短码，返回等待中的进程和短码。"""
+    p = subprocess.Popen([os.path.join(lab.bins, "ofl"), "--socket", lab.path(admin + ".sock"), "invite", "--code"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    code = ""
+
+    def shown():
+        nonlocal code
+        pairing = lab.status(admin).get("pairing") or {}
+        code = (pairing.get("code") or "") if pairing.get("state") == "waiting" else ""
+        return bool(code)
+
+    lab.until(f"{admin} 显示短码", 10, shown)
+    return p, code.replace(" ", "")
+
+
+def pair_code(bins):
+    """配对短码：两台设备在不同的 NAT 之后，经种子节点的信箱配对。输错口令使短码作废。"""
+    public = {"p0": Host("203.0.113.10")}
+    with Lab(bins, public=public, a=home(1), b=home(2), c=home(3), args={"p0": ["--publish-after", "0"]}) as lab:
+        seed = lab.node("p0", password="")
+        for n in "abc":
+            lab.ofl(n, "set", "seeds", seed)
+        lab.ofl("a", "create", "homenet")
+        # 信道号相同、口令不同：只能猜一次，猜错后短码作废
+        waiting, code = show_code(lab, "a")
+        wrong = code[:4] + ("000000" if code[4:] != "000000" else "111111")
+        lab.ofl("c", "join", "--no-wait", wrong)
+        out, _ = waiting.communicate(timeout=60)
+        assert waiting.returncode != 0 and "错误的短码" in out, out
+        assert lab.member("a", "c") is None
+        waiting, code = show_code(lab, "a")
+        start = time.monotonic()
+        out = lab.ofl("b", "join", code)
+        print(f"  配对用时 {time.monotonic() - start:.1f} 秒")
+        assert "已加入网络“homenet”" in out, out
+        out, _ = waiting.communicate(timeout=30)
+        assert waiting.returncode == 0 and "已添加设备“device-b”" in out, out
+        print(f"  连通用时 {lab.wait('a', 'b', '直连', 30):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
+def pair_code_lan(bins):
+    """配对短码：没有任何节点，同一局域网的两台设备经组播配对后直接连通。"""
+    nat = Nat("198.51.100.1")
+    with Lab(bins, public={}, a=Host("192.168.1.2", nat, "home"), b=Host("192.168.1.3", nat, "home")) as lab:
+        lab.ofl("a", "create", "homenet")
+        waiting, code = show_code(lab, "a")
+        start = time.monotonic()
+        out = lab.ofl("b", "join", code)
+        print(f"  配对用时 {time.monotonic() - start:.1f} 秒")
+        assert "已加入网络“homenet”" in out, out
+        out, _ = waiting.communicate(timeout=30)
+        assert waiting.returncode == 0, out
+        print(f"  连通用时 {lab.wait('a', 'b', '直连', 30):.1f} 秒")
+        lab.expect_ping("a", "b")
+
+
 def stranger_relay(bins):
     """只靠陌生人的公共节点：双方都无法打洞时，由公共节点转发。"""
     public = {"p0": Host("203.0.113.10")}
@@ -1093,7 +1151,7 @@ SCENARIOS = {f.__name__: f for f in (
     stable_stable, varying_stable, varying_varying, regular_ports, lossy, failover, two_networks,
     coordinated_by_member, relayed_by_member, port_mapping, local_network, public_nodes, stranger_relay, reach_classes,
     introduced_relay,
-    callback_retry,
+    callback_retry, pair_code, pair_code_lan,
     switch_network, sleeping,
     small_mtu, private, restart, idle_mapping, steady, names, access_rules, subnet_routes, port_forward, broadcast)}
 

@@ -147,6 +147,10 @@ textarea { resize: vertical; min-height: 80px; word-break: break-all; }
 .phrase span { font-family: Consolas, "Cascadia Mono", monospace; }
 .phrase span::before { content: attr(data-n) ". "; color: var(--muted); }
 
+.pair-code {
+  font-family: Consolas, "Cascadia Mono", monospace; font-size: 2em; letter-spacing: 0.1em;
+  text-align: center; margin: 8px 0;
+}
 .qr { align-self: center; background: #fff; padding: 4px; border-radius: 6px; line-height: 0; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; }
 

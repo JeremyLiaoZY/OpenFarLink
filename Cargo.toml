@@ -39,6 +39,7 @@ portmapper = { version = "0.20", default-features = false }
 prost = "0.14"
 proptest = { version = "1", default-features = false, features = ["std"] }
 ring = "0.17"
+spake2 = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

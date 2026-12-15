@@ -5,6 +5,7 @@
 mod discovery;
 pub mod invite;
 mod key;
+pub mod pair;
 pub mod record;
 mod seal;
 pub mod state;

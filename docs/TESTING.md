@@ -33,6 +33,8 @@ sudo python3 tests/netsim/netsim.py target/release
 | `public_nodes` | 不指定自己的节点，只靠公共节点组网 |
 | `introduced_relay` | 只按 IP 过滤的设备经公共节点介绍，为两台对称 NAT 之后的设备转发 |
 | `callback_retry` | 第三方与请求者有过联系时回答不适合，节点改请其他设备 |
+| `pair_code` | 不同 NAT 之后的两台设备经种子节点的信箱用短码配对；输错口令使短码作废 |
+| `pair_code_lan` | 没有任何节点，同一局域网的两台设备经组播用短码配对 |
 | `reach_classes` | 按 NAT 的映射和过滤方式分出可达、可介绍和只能向外连接三类，第三方回连由普通设备完成 |
 | `switch_network` | 切换到另一个网络，TCP 连接不断开 |
 | `sleeping` | 休眠后醒来，自动恢复直连 |

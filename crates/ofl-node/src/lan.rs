@@ -15,8 +15,8 @@ use tokio::net::UdpSocket;
 
 use crate::{Inner, network::now_unix};
 
-const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 79, 70);
-const PORT: u16 = 24_679;
+pub(crate) const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 79, 70);
+pub(crate) const PORT: u16 = 24_679;
 const MAGIC: &[u8; 4] = b"OFL\x01";
 const TOKEN: usize = 16;
 const MAX_TOKENS: usize = 64;
@@ -44,7 +44,7 @@ fn decode(data: &[u8]) -> Option<(u16, Vec<[u8; TOKEN]>)> {
 }
 
 /// 在每块网卡上加入组播。网卡变化后重新创建。
-fn open(interfaces: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
+pub(crate) fn open(interfaces: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // 允许同一台机器上运行多个节点
     s.set_reuse_address(true)?;
@@ -60,7 +60,7 @@ fn open(interfaces: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
 }
 
 impl Inner {
-    fn lan_interfaces(&self) -> Vec<Ipv4Addr> {
+    pub(crate) fn lan_interfaces(&self) -> Vec<Ipv4Addr> {
         let ips = self.interface_ips().into_iter();
         ips.filter_map(|ip| if let IpAddr::V4(ip) = ip { Some(ip) } else { None }).collect()
     }

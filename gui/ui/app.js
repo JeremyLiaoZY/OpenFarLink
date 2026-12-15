@@ -358,13 +358,47 @@ function showPhrase(phrase) {
   );
 }
 
+// 与后台的判断一致：10 位数字，其间可有空格和连字符
+function isPairCode(text) {
+  const t = text.trim();
+  return /^[\d -]+$/.test(t) && t.replace(/\D/g, "").length === 10;
+}
+
+// 对话框打开期间跟踪配对进度，直到完成、失败或对话框被关闭
+function watchPairing(onUpdate) {
+  const tick = async () => {
+    if (!dialog.open) return;
+    try {
+      const s = await api({ cmd: "status" });
+      status = s;
+      if (onUpdate(s.pairing) === false) return;
+    } catch (e) {
+      showDialogError(e);
+    }
+    setTimeout(tick, 1000);
+  };
+  setTimeout(tick, 1000);
+}
+
+function pairResult(p, waiting, done) {
+  if (!p) return [false, T("配对已取消")];
+  if (p.state === "done") return [false, done(p.detail)];
+  if (p.state === "failed") return [false, TB(p.detail)];
+  return [true, waiting];
+}
+
 function joinNetwork() {
-  const link = h("textarea", { placeholder: T("粘贴邀请链接") });
+  const link = h("textarea", { placeholder: T("粘贴邀请链接，或输入管理员设备上显示的 10 位短码") });
   openDialog(
     h("h3", {}, T("加入网络")),
-    h("label", {}, T("邀请链接"), link),
+    h("label", {}, T("邀请链接或配对短码"), link),
     errorLine(),
     buttons(cancelButton(), submit(T("加入"), async () => {
+      if (isPairCode(link.value)) {
+        await api({ cmd: "pair-join", code: link.value.trim() });
+        showPairJoin();
+        return false;
+      }
       const r = await api({ cmd: "join", link: link.value.trim() });
       view = { page: "network", net: r.network, tab: "devices", device: null };
       if (!r.waiting) return true;
@@ -381,6 +415,56 @@ function joinNetwork() {
   link.focus();
 }
 
+function showPairJoin() {
+  const line = h("p", {}, T("正在寻找显示短码的设备……"));
+  const done = h("button", { type: "button", onclick: closeDialog }, T("好"));
+  openDialog(
+    h("h3", {}, T("用短码加入")),
+    line,
+    h("p", { class: "sub" }, T("两台设备需在同一局域网中，或都能连接公共节点。")),
+    errorLine(),
+    buttons(h("button", {
+      type: "button", class: "secondary",
+      onclick: () => api({ cmd: "pair-cancel" }).catch(() => {}).finally(() => { closeDialog(); refresh(); }),
+    }, T("取消")), done),
+  );
+  watchPairing((p) => {
+    const [waiting, text] = pairResult(p, T("正在寻找显示短码的设备……"), (name) => T("已加入网络“{0}”", name));
+    line.textContent = text;
+    line.className = p && p.state === "failed" ? "bad" : "";
+    if (!waiting) {
+      const net = p && p.state === "done" ? (status.networks.find((n) => n.name === p.detail) || {}).id : null;
+      if (net) view = { page: "network", net, tab: "devices", device: null };
+      refresh();
+    }
+    return waiting;
+  });
+}
+
+function showPairCode(net, r) {
+  const line = h("p", {}, T("正在等待新设备输入……"));
+  const minutes = Math.max(1, Math.ceil((r.expires - Date.now() / 1000) / 60));
+  openDialog(
+    h("h3", {}, T("配对短码")),
+    h("p", { class: "pair-code" }, r.code),
+    h("p", {}, T("{0} 分钟内有效。在新设备上打开 OpenFarLink，选择“加入网络”并输入这 10 位数字。", minutes)),
+    h("p", { class: "warn" }, T("只用于手边的设备，请勿发给他人。输入正确的设备会直接加入，无需你批准。")),
+    line,
+    errorLine(),
+    buttons(h("button", {
+      type: "button", class: "secondary",
+      onclick: () => api({ cmd: "pair-cancel" }).catch(() => {}).finally(() => { closeDialog(); refresh(); }),
+    }, T("取消")), h("button", { type: "button", onclick: closeDialog }, T("好"))),
+  );
+  watchPairing((p) => {
+    const [waiting, text] = pairResult(p, T("正在等待新设备输入……"), (name) => T("已添加设备“{0}”", name));
+    line.textContent = text;
+    line.className = p && p.state === "failed" ? "bad" : "";
+    if (!waiting) refresh();
+    return waiting;
+  });
+}
+
 function invite(net) {
   const pre = h("input", { type: "checkbox" });
   openDialog(
@@ -388,8 +472,12 @@ function invite(net) {
     h("label", { class: "check" }, pre, T("预授权：对方无需批准即可加入")),
     h("p", { class: "sub" },
       T("默认需要你核对指纹后批准。预授权的链接只能使用一次，任何拿到它的人都能加入，请只通过可信的途径发送。")),
+    h("p", { class: "sub" }, T("新设备在手边时，可改用配对短码：在新设备上输入 10 位数字即可加入，无需核对指纹。")),
     errorLine(),
-    buttons(cancelButton(), submit(T("生成链接"), async () => {
+    buttons(cancelButton(), submit(T("用短码添加"), async () => {
+      showPairCode(net, await api({ cmd: "pair-start", network: net.id }));
+      return false;
+    }, "secondary"), submit(T("生成链接"), async () => {
       const r = await api({
         cmd: "invite", network: net.id, preauthorized: pre.checked,
         hours: null, name: "", owner: "", ipv4: null,
@@ -555,13 +643,17 @@ function renderSidebar() {
   }
   $("networks").replaceChildren(...items);
   const joins = status ? status.joins : [];
+  const pairing = status && status.pairing && status.pairing.state === "waiting" ? status.pairing : null;
   $("joins").replaceChildren(...joins.map((j) => h("div", { class: "notice" + (j.error ? " error" : "") },
     j.error ? T("加入“{0}”失败：{1}", j.name, TB(j.error)) : T("正在等待“{0}”的管理员批准", j.name),
     h("button", {
       class: "link",
       onclick: () => api({ cmd: "cancel-join", network: j.network }).then(refresh, alertError),
     }, T("取消")),
-  )));
+  )), ...(pairing ? [h("div", { class: "notice" },
+    pairing.host ? T("配对短码 {0} 正在等待新设备输入", pairing.code) : T("正在用配对短码寻找管理员设备"),
+    h("button", { class: "link", onclick: () => api({ cmd: "pair-cancel" }).then(refresh, alertError) }, T("取消")),
+  )] : []));
 }
 
 function renderBanner() {

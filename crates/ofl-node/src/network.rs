@@ -475,6 +475,30 @@ impl Networks {
         })
     }
 
+    /// 经配对短码加入的设备：对方已证明知道短码，直接签发证书（设计文档 5.4）。
+    pub fn pair_approve(
+        &self,
+        id: &PublicKey,
+        device: &PublicKey,
+        box_key: BoxPublic,
+        name: &str,
+    ) -> anyhow::Result<Issued> {
+        self.modify(id, |n, me| {
+            require_admin(n, me)?;
+            if n.view.standing(device) == Standing::Revoked {
+                bail!("该设备已被移出网络，需更换设备密钥才能重新加入");
+            }
+            let now = now_unix();
+            let cert = n.view.new_cert(*device, box_key, clean_name(name), now, None);
+            let mut issued = vec![n.set.issue(me, Kind::MemberCert(cert))?];
+            n.requests.remove(device);
+            n.denied.remove(device);
+            n.refresh(&me.public(), &self.secret, now);
+            issued.extend(share_key(n, me)?);
+            Ok(issued)
+        })
+    }
+
     pub fn deny(&self, id: &PublicKey, device: &PublicKey) -> anyhow::Result<JoinRequest> {
         self.modify(id, |n, me| {
             require_admin(n, me)?;

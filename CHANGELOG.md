@@ -2,6 +2,11 @@
 
 每个版本的说明分中英文两部分。发布流程取对应版本一节作为 GitHub Release 的说明。
 
+## 未发布
+
+- 配对短码：新设备在手边时，在管理员设备上生成 10 位数字，在新设备上输入即可加入，无需核对指纹。经种子节点或局域网交换消息，没有任何节点时也能在局域网中完成。
+- Pairing codes: when the new device is at hand, create a 10-digit code on an administrator's device and enter it on the new one to join, with no fingerprint to check. Messages go through seed nodes or the local network, so it also works on a LAN with no nodes at all.
+
 ## v0.1.0
 
 首个公开版本，处于早期开发阶段：**未经安全审计，协议和数据格式在 1.0 之前可能不兼容地变化**，请不要用于重要场合。

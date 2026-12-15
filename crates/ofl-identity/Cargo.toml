@@ -17,6 +17,7 @@ data-encoding.workspace = true
 hpke.workspace = true
 prost.workspace = true
 ring.workspace = true
+spake2.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 

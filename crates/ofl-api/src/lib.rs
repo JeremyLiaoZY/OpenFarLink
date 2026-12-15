@@ -58,6 +58,15 @@ pub enum Request {
     CancelJoin {
         network: String,
     },
+    /// 生成配对短码，供手边的新设备输入（设计文档 5.4）。
+    PairStart {
+        network: Option<String>,
+    },
+    /// 输入其他设备显示的配对短码。
+    PairJoin {
+        code: String,
+    },
+    PairCancel,
     Leave {
         network: String,
     },
@@ -198,6 +207,11 @@ pub enum Response {
     Link {
         link: String,
     },
+    Pair {
+        /// 按 4、3、3 分组的 10 位数字。
+        code: String,
+        expires: u64,
+    },
     Joined {
         network: String,
         waiting: bool,
@@ -235,6 +249,9 @@ pub struct Status {
     pub fingerprint: String,
     pub networks: Vec<Network>,
     pub joins: Vec<Join>,
+    /// 进行中或刚结束的配对。
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
     pub nodes: Vec<Node>,
     pub assist: Assist,
     /// 需要用户留意的事项。
@@ -381,6 +398,27 @@ pub struct Join {
     pub name: String,
     /// 失败原因。`None` 表示仍在等待批准。
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pairing {
+    /// 本机是显示短码的管理员设备。
+    pub host: bool,
+    /// 只在管理员设备上提供。
+    pub code: Option<String>,
+    pub network: Option<String>,
+    pub expires: u64,
+    /// `waiting`、`done` 或 `failed`。
+    pub state: String,
+    /// 完成时，管理员设备上为对方的设备名，新设备上为网络名；失败时为原因。
+    pub detail: String,
+}
+
+/// 是否像配对短码：10 位数字，其间可有空格和连字符。
+pub fn is_pair_code(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+        && text.chars().filter(char::is_ascii_digit).count() == 10
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

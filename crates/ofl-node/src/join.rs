@@ -130,6 +130,7 @@ impl Inner {
             .filter(|j| j.state == JoinState::Waiting)
             .map(|j| response_mailbox(&j.link.network, &j.link.secret.public(), &me))
             .collect();
+        out.extend(self.pair_mailbox());
         for boxes in self.networks.each(|id, n| {
             let open = n.view.invites.values().filter(|i| !i.grant.preauthorized);
             let open = open.filter(|i| n.view.admins.contains(&me) && now < i.grant.expires + 3600);
@@ -141,6 +142,10 @@ impl Inner {
     }
 
     pub fn on_mail(self: &Arc<Self>, address: [u8; 32], data: &[u8]) {
+        if self.pair_mailbox() == Some(address) {
+            self.on_pair_message(data);
+            return;
+        }
         let me = self.networks.me();
         let join = self.joins.lock().unwrap().iter().find_map(|j| {
             let invite = j.link.secret.public();
