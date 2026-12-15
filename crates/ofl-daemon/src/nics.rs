@@ -170,7 +170,14 @@ impl Nics {
                         if let Some((ip, prefix)) = addresses.ipv4 {
                             platform::firewall_allow(&interface_name(&id), ip, prefix).await;
                         }
-                        let task = tokio::spawn(forward(self.node.clone(), id, nic.clone())).abort_handle();
+                        let own = addresses
+                            .ipv4
+                            .map(|a| IpAddr::V4(a.0))
+                            .into_iter()
+                            .chain([addresses.ipv6.into()]);
+                        let own = own.collect();
+                        let task =
+                            tokio::spawn(forward(self.node.clone(), id, nic.clone(), own)).abort_handle();
                         let server = addresses.ipv4.map_or(IpAddr::V6(addresses.ipv6), |a| a.0.into());
                         let dns = tokio::spawn(crate::dns::serve(self.names.clone(), server)).abort_handle();
                         self.errors.lock().unwrap().remove(&id);
@@ -258,10 +265,16 @@ fn guid(network: &PublicKey) -> [u8; 16] {
 }
 
 /// 把本机发出的包交给节点。
-async fn forward(node: Arc<Node>, network: PublicKey, nic: Arc<VirtualNic>) {
+///
+/// macOS 的 utun 是点对点网卡，发往本机虚拟地址的包也会从网卡发出，而不是由系统在本机处理，
+/// 本机因此访问不到自己的设备名解析服务。这些包写回网卡，由系统当作收到的包处理。
+async fn forward(node: Arc<Node>, network: PublicKey, nic: Arc<VirtualNic>, own: Vec<IpAddr>) {
     let mut buf = vec![0; 65536];
     loop {
         match nic.recv(&mut buf).await {
+            Ok(n) if ofl_net::addresses(&buf[..n]).is_some_and(|(_, to)| own.contains(&to)) => {
+                let _ = nic.send(&buf[..n]).await;
+            }
             // 对方未连接时丢弃，由上层协议重传
             Ok(n) => drop(node.send(&network, &buf[..n])),
             Err(e) => {

@@ -440,14 +440,24 @@ mod macos {
         let _ = tool("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
     }
 
+    /// macOS 复制文件时保留原文件的所有者，经 sudo 复制用户编译的程序后，普通用户仍能改写它，
+    /// 而服务以 root 运行。复制后改为 root 所有。
+    fn copy_program(from: &Path, to: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        super::copy_program(from, to)?;
+        std::os::unix::fs::chown(to, Some(0), Some(0))
+            .and_then(|_| std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)))
+            .with_context(|| format!("无法设置 {} 的权限，请使用 sudo 运行", to.display()))
+    }
+
     pub fn install(public_only: bool, port: Option<u16>) -> anyhow::Result<()> {
         // 服务以 root 运行，程序须放在普通用户无法改写的位置。新装的系统中可能没有 /usr/local/bin
         std::fs::create_dir_all(BIN).with_context(|| format!("无法创建 {BIN}，请使用 sudo 运行"))?;
         let current = std::env::current_exe()?;
-        super::copy_program(&current, &Path::new(BIN).join("ofld"))?;
+        copy_program(&current, &Path::new(BIN).join("ofld"))?;
         let cli = current.with_file_name("ofl");
         if cli.exists() {
-            super::copy_program(&cli, &Path::new(BIN).join("ofl"))?;
+            copy_program(&cli, &Path::new(BIN).join("ofl"))?;
         }
         let dir = platform::state_dir();
         std::fs::create_dir_all(&dir)?;
