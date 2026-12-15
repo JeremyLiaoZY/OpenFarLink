@@ -932,7 +932,10 @@ impl Server {
             },
             notices,
             local: api::Local {
-                subnets: crate::routes::local_subnets().iter().map(ToString::to_string).collect(),
+                subnets: crate::routes::local_subnets(&self.nics.interfaces())
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
                 can_share: cfg!(target_os = "linux"),
                 subnet_routing: settings.subnet_routing,
             },

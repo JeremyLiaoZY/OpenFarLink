@@ -79,6 +79,11 @@ impl Nics {
         self.names.read().unwrap().clone()
     }
 
+    /// 本程序持有的全部虚拟网卡名。
+    pub fn interfaces(&self) -> Vec<String> {
+        self.active.lock().unwrap().values().map(|a| a.name.clone()).collect()
+    }
+
     pub fn name(&self, network: &PublicKey) -> Option<String> {
         self.active.lock().unwrap().get(network).map(|a| a.name.clone())
     }
@@ -86,7 +91,11 @@ impl Nics {
     pub fn errors(&self) -> Vec<String> {
         let mut out: Vec<_> = self.errors.lock().unwrap().values().cloned().collect();
         if !self.dns_failed.lock().unwrap().is_empty() {
-            let hint = if cfg!(windows) { "请检查 DNS Client 服务" } else { "需要 systemd-resolved" };
+            let hint = match () {
+                _ if cfg!(windows) => "请检查 DNS Client 服务",
+                _ if cfg!(target_os = "macos") => "无法写入 /etc/resolver",
+                _ => "需要 systemd-resolved",
+            };
             out.push(format!("未能配置设备名解析，只能用 IP 地址访问（{hint}）"));
         }
         out.extend(self.route_notices.lock().unwrap().iter().cloned());
@@ -238,7 +247,7 @@ impl Nics {
     }
 }
 
-/// Linux 的网卡名最多 15 个字符。
+/// Linux 的网卡名最多 15 个字符。macOS 不使用这个名字，由系统分配 `utunN`。
 pub fn interface_name(network: &PublicKey) -> String {
     let id = network.to_string();
     if cfg!(windows) { format!("OpenFarLink-{}", &id[..8]) } else { format!("ofl-{}", &id[..8]) }

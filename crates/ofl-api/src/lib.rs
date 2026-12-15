@@ -1,6 +1,6 @@
 //! 后台服务 `ofld` 的本地管理接口（设计文档 8.1）。
 //!
-//! 每个连接发送一行 JSON 请求，收到一行 JSON 回复。Windows 使用命名管道，Linux 使用 Unix
+//! 每个连接发送一行 JSON 请求，收到一行 JSON 回复。Windows 使用命名管道，Linux 和 macOS 使用 Unix
 //! 套接字，权限均限制为管理员。**能访问该接口的人就能管理网络。**
 
 use std::{
@@ -18,6 +18,7 @@ pub fn default_socket() -> PathBuf {
     match std::env::var_os("OFL_SOCKET") {
         Some(p) => p.into(),
         None if cfg!(windows) => r"\\.\pipe\openfarlink".into(),
+        None if cfg!(target_os = "macos") => "/var/run/openfarlink/ofld.sock".into(),
         None => "/run/openfarlink/ofld.sock".into(),
     }
 }

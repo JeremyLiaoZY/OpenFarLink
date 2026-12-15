@@ -7,7 +7,7 @@ fn filter() -> EnvFilter {
         .unwrap_or_else(|_| "info,noq=warn,noq_proto=warn,noq_udp=warn,tun_rs=warn".into())
 }
 
-/// 输出到终端。Linux 服务的输出由 journald 保存。
+/// 输出到终端。Linux 服务的输出由 journald 保存，Windows 和 macOS 的服务写入文件。
 pub fn console() {
     // 写入 journal 或文件时不带颜色
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::env::var_os("NO_COLOR").is_none();
@@ -15,7 +15,7 @@ pub fn console() {
 }
 
 /// 输出到文件，超过上限时保留一份旧文件。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn file(path: std::path::PathBuf) -> std::io::Result<()> {
     let file = std::sync::Mutex::new(RotatingFile::open(path)?);
     tracing_subscriber::fmt()
@@ -27,14 +27,14 @@ pub fn file(path: std::path::PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct RotatingFile {
     path: std::path::PathBuf,
     file: std::fs::File,
     size: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl RotatingFile {
     const LIMIT: u64 = 5 * 1024 * 1024;
 
@@ -45,7 +45,7 @@ impl RotatingFile {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl std::io::Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.size > Self::LIMIT {
@@ -64,7 +64,7 @@ impl std::io::Write for RotatingFile {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use std::io::Write;
 

@@ -31,11 +31,15 @@ pub struct Routes {
     pub router_error: Option<String>,
 }
 
-/// 本机物理网卡所在的 IPv4 网段，排除虚拟网卡。
-pub fn local_subnets() -> Vec<Subnet> {
+/// 本机所在的 IPv4 网段，排除本程序的虚拟网卡。
+///
+/// `own` 为本程序持有的虚拟网卡名。只排除这些，不按名字前缀判断：macOS 上其他 VPN 和
+/// iCloud 专用代理也使用 utun，用户可能正需要经它们访问某些网段。
+pub fn local_subnets<'a>(own: impl IntoIterator<Item = &'a String>) -> Vec<Subnet> {
+    let own: BTreeSet<_> = own.into_iter().collect();
     let list = if_addrs::get_if_addrs().unwrap_or_default();
     list.iter()
-        .filter(|i| !i.name.starts_with("ofl-") && !i.name.starts_with("OpenFarLink-") && !i.is_loopback())
+        .filter(|i| !own.contains(&i.name) && !i.is_loopback())
         .filter_map(|i| match &i.addr {
             if_addrs::IfAddr::V4(a) => {
                 let prefix = u32::from(a.netmask).count_ones();
@@ -51,7 +55,7 @@ impl Routes {
     /// 使系统的路由和转换规则与各网络中已生效的网段一致。`nics` 为网络到网卡名。
     pub async fn apply(&mut self, node: &Node, nics: &BTreeMap<PublicKey, String>) {
         let me = node.id();
-        let local = local_subnets();
+        let local = local_subnets(nics.values());
         let settings = node.settings();
         let mut routes = BTreeSet::new();
         let mut nat = BTreeSet::new();

@@ -1,10 +1,13 @@
-//! 安装和运行系统服务：Windows 使用服务管理器，Linux 使用 systemd。
+//! 安装和运行系统服务：Windows 使用服务管理器，Linux 使用 systemd，macOS 使用 launchd。
 
 #[cfg(windows)]
 pub use windows::{install, run, uninstall};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub use linux::{install, run, uninstall};
+
+#[cfg(target_os = "macos")]
+pub use macos::{install, run, uninstall};
 
 /// 升级时先删除旧文件，正在运行的程序不受影响。
 fn copy_program(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
@@ -256,7 +259,7 @@ mod windows {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod linux {
     use std::{path::Path, process::Command};
 
@@ -346,6 +349,152 @@ mod linux {
             let text = super::unit(true, Some(7000));
             assert!(text.contains("\nExecStart=/usr/local/bin/ofld service --public-only --port 7000\n"));
             assert!(text.lines().all(|l| !l.starts_with(' ')));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{path::Path, process::Command, time::Duration};
+
+    use anyhow::{Context, bail};
+
+    use crate::{RunArgs, caller::GROUP, platform};
+
+    const LABEL: &str = "org.openfarlink.ofld";
+    const PLIST: &str = "/Library/LaunchDaemons/org.openfarlink.ofld.plist";
+    const BIN: &str = "/usr/local/bin";
+
+    /// 由 launchd 启动。launchd 不保存输出，日志写入状态目录；启动前出错时的信息见 ofld.err.log。
+    pub fn run(args: RunArgs) -> anyhow::Result<()> {
+        let dir = args.state_dir.clone().unwrap_or_else(platform::state_dir);
+        std::fs::create_dir_all(&dir)?;
+        crate::log::file(dir.join("ofld.log"))?;
+        let result = crate::runtime()?.block_on(crate::run(args, platform::interrupted()));
+        if let Err(e) = &result {
+            tracing::error!("服务异常停止：{e:#}");
+        }
+        result
+    }
+
+    fn tool(program: &str, args: &[&str]) -> anyhow::Result<()> {
+        let out = Command::new(program).args(args).output().with_context(|| format!("无法运行 {program}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("{program} {} 失败：{}", args.join(" "), err.trim());
+        }
+        Ok(())
+    }
+
+    /// 异常退出时由 launchd 重新启动，正常停止时不重启，与 Linux 的 Restart=on-failure 一致。
+    fn plist(public_only: bool, port: Option<u16>) -> String {
+        let mut args = vec![format!("{BIN}/ofld"), "service".into()];
+        if public_only {
+            args.push("--public-only".into());
+        }
+        if let Some(port) = port {
+            args.extend(["--port".into(), port.to_string()]);
+        }
+        let args: String = args.iter().map(|a| format!("\t\t<string>{a}</string>\n")).collect();
+        let err = platform::state_dir().join("ofld.err.log");
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n<dict>\n\
+             \t<key>Label</key>\n\t<string>{LABEL}</string>\n\
+             \t<key>ProgramArguments</key>\n\t<array>\n{args}\t</array>\n\
+             \t<key>RunAtLoad</key>\n\t<true/>\n\
+             \t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\
+             \t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n\
+             \t<key>StandardErrorPath</key>\n\t<string>{}</string>\n\
+             </dict>\n</plist>\n",
+            err.display()
+        )
+    }
+
+    /// 执行安装的用户：经 sudo 时为 SUDO_USER，经安装包时为当前登录桌面的用户。
+    fn installing_user() -> Option<String> {
+        let console = || {
+            let out = Command::new("/usr/bin/stat").args(["-f", "%Su", "/dev/console"]).output().ok()?;
+            String::from_utf8(out.stdout).ok()
+        };
+        let user = std::env::var("SUDO_USER").ok().or_else(console)?;
+        let user = user.trim();
+        (!user.is_empty() && user != "root").then(|| user.to_string())
+    }
+
+    /// 创建 openfarlink 组并加入安装者，桌面程序和命令行不必以管理员身份运行（设计文档 8.1）。
+    fn grant_group() -> anyhow::Result<Option<String>> {
+        if crate::caller::group_id(GROUP).is_none() {
+            tool("/usr/sbin/dseditgroup", &["-o", "create", "-r", "OpenFarLink", GROUP])
+                .context("无法创建用户组")?;
+        }
+        let Some(user) = installing_user() else { return Ok(None) };
+        tool("/usr/sbin/dseditgroup", &["-o", "edit", "-a", &user, "-t", "user", GROUP])
+            .with_context(|| format!("无法把 {user} 加入用户组 {GROUP}"))?;
+        Ok(Some(user))
+    }
+
+    /// 停止已加载的服务。没有加载时也视为成功。
+    fn stop() {
+        let _ = tool("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    }
+
+    pub fn install(public_only: bool, port: Option<u16>) -> anyhow::Result<()> {
+        // 服务以 root 运行，程序须放在普通用户无法改写的位置。新装的系统中可能没有 /usr/local/bin
+        std::fs::create_dir_all(BIN).with_context(|| format!("无法创建 {BIN}，请使用 sudo 运行"))?;
+        let current = std::env::current_exe()?;
+        super::copy_program(&current, &Path::new(BIN).join("ofld"))?;
+        let cli = current.with_file_name("ofl");
+        if cli.exists() {
+            super::copy_program(&cli, &Path::new(BIN).join("ofl"))?;
+        }
+        let dir = platform::state_dir();
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let user = grant_group()?;
+        std::fs::write(PLIST, plist(public_only, port))
+            .with_context(|| format!("无法写入 {PLIST}，请使用 sudo 运行"))?;
+        stop();
+        // 刚停止的服务可能还没有完全退出，此时 bootstrap 会失败
+        let mut result = Ok(());
+        for _ in 0..20 {
+            result = tool("/bin/launchctl", &["bootstrap", "system", PLIST]);
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        result.context("启动服务失败")?;
+        println!("服务 {LABEL} 已安装并启动，程序位于 {BIN}");
+        println!("日志：{}", dir.join("ofld.log").display());
+        if let Some(user) = user {
+            println!("已把 {user} 加入用户组 {GROUP}，无需 sudo 即可使用 ofl 和桌面程序");
+        }
+        Ok(())
+    }
+
+    pub fn uninstall() -> anyhow::Result<()> {
+        if !Path::new(PLIST).exists() {
+            bail!("没有安装服务");
+        }
+        stop();
+        std::fs::remove_file(PLIST).context("无法删除服务文件，请使用 sudo 运行")?;
+        let _ = tool("/usr/sbin/dseditgroup", &["-o", "delete", GROUP]);
+        crate::runtime()?.block_on(platform::dns_remove(None));
+        println!("服务已删除。密钥和网络数据保留在 {}", platform::state_dir().display());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn plist_file() {
+            let text = super::plist(true, Some(7000));
+            let args = "<string>/usr/local/bin/ofld</string>\n\t\t<string>service</string>\n\
+                        \t\t<string>--public-only</string>\n\t\t<string>--port</string>\n\t\t<string>7000</string>\n";
+            assert!(text.contains(args), "{text}");
+            assert!(text.starts_with("<?xml") && text.ends_with("</plist>\n"));
         }
     }
 }
