@@ -531,6 +531,22 @@ tr.ours {
   margin: 0 0 16px;
 }
 
+/* 下载 */
+.downloads {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px 48px;
+}
+
+.downloads p {
+  margin: 0 0 14px;
+  color: var(--muted);
+}
+
+.note.after {
+  margin: 22px 0 44px;
+}
+
 /* 开始使用：步骤 */
 .steps {
   margin: 0;
@@ -589,6 +605,10 @@ pre .comment {
   color: #8fa2bd;
 }
 
+.steps p.below {
+  margin: 10px 0 0;
+}
+
 .ports {
   display: flex;
   flex-wrap: wrap;
@@ -640,6 +660,7 @@ pre .comment {
 
   .features,
   .columns,
+  .downloads,
   .uses li {
     grid-template-columns: 1fr;
   }

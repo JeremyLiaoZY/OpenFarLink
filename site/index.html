@@ -57,7 +57,7 @@
           <p lang="zh">家里的 NAS、公司的电脑、出差带的笔记本、老家的树莓派，装上 OpenFarLink 后就像插在同一台路由器上：用名字互相访问，远程桌面、文件共享、SSH 都和在家里一样。不需要注册账号，也不需要自己搭服务器。</p>
           <p lang="en">The NAS at home, the desktop at the office, the laptop you travel with, the Raspberry Pi at your parents' place: with OpenFarLink they behave as if plugged into the same router. Reach them by name; remote desktop, file sharing and SSH just work. No account to register, no server to run.</p>
           <div class="actions">
-            <a class="button primary" href="#start"><span lang="zh">开始使用</span><span lang="en">Get started</span></a>
+            <a class="button primary" href="#start"><span lang="zh">下载安装</span><span lang="en">Download</span></a>
             <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink"><span lang="zh">在 GitHub 上查看</span><span lang="en">View on GitHub</span></a>
           </div>
         </div>
@@ -452,38 +452,59 @@
       <div class="wrap">
         <h2 lang="zh">开始使用</h2>
         <h2 lang="en">Get started</h2>
-        <p class="lead" lang="zh">目前需要从源码构建。Windows 可以按 <a href="https://github.com/ksamwang/OpenFarLink/blob/main/gui/README.md">gui/README.md</a> 打包安装程序，它会一并安装后台服务、命令行和桌面程序。</p>
-        <p class="lead" lang="en">For now, build from source. On Windows you can build an installer as described in <a href="https://github.com/ksamwang/OpenFarLink/blob/main/gui/README.md">gui/README.md</a>; it installs the service, the command line and the desktop app.</p>
+        <p class="lead" lang="zh">在每台设备上安装，然后在其中一台上创建网络，把其他设备加进来。</p>
+        <p class="lead" lang="en">Install it on each device, create a network on one of them, then add the others.</p>
+        <!-- 发布新版本时，更新下面链接和命令中的版本号 -->
+        <div class="downloads">
+          <div>
+            <h3>Windows</h3>
+            <p lang="zh">含桌面程序，以管理员身份运行安装。</p>
+            <p lang="en">Includes the desktop app. Run as administrator.</p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/OpenFarLink-0.2.0-windows-x86_64-setup.exe"><span lang="zh">下载安装程序</span><span lang="en">Download installer</span></a>
+            </div>
+          </div>
+          <div>
+            <h3>Linux</h3>
+            <p lang="zh">命令行版，需要 glibc 2.17 以上。</p>
+            <p lang="en">Command line, glibc 2.17 or later.</p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/openfarlink-0.2.0-linux-x86_64.tar.gz"><span lang="zh">下载 x86_64</span><span lang="en">Download x86_64</span></a>
+              <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/openfarlink-0.2.0-linux-aarch64.tar.gz"><span lang="zh">下载 ARM64</span><span lang="en">Download ARM64</span></a>
+            </div>
+          </div>
+        </div>
+        <p class="note after" lang="zh">当前版本 v0.2.0。<a href="https://github.com/ksamwang/OpenFarLink/releases">全部版本、命令行压缩包和校验值</a>，或<a href="https://github.com/ksamwang/OpenFarLink#从源码构建">从源码构建</a>。</p>
+        <p class="note after" lang="en">Current version: v0.2.0. <a href="https://github.com/ksamwang/OpenFarLink/releases">All versions, the command-line zip and checksums</a>, or <a href="https://github.com/ksamwang/OpenFarLink/blob/main/README.en.md#building-from-source">build from source</a>.</p>
         <ol class="steps">
           <li>
-            <h3 lang="zh">构建</h3><h3 lang="en">Build</h3>
-            <p lang="zh">需要 Rust 1.91 以上和 C 编译器。</p>
-            <p lang="en">Requires Rust 1.91 or later and a C compiler.</p>
-            <pre><code>cargo build --release -p ofl-daemon -p ofl-cli</code></pre>
-          </li>
-          <li>
-            <h3 lang="zh">在每台设备上安装后台服务</h3><h3 lang="en">Install the service on each device</h3>
-            <p lang="zh">以管理员或 root 身份运行。</p>
-            <p lang="en">Run as administrator or root.</p>
-            <pre><code>ofld install</code></pre>
+            <h3 lang="zh">安装</h3><h3 lang="en">Install</h3>
+            <p lang="zh">Windows 运行安装程序即可。Linux 解压后安装后台服务：</p>
+            <p lang="en">On Windows, run the installer. On Linux, unpack and install the service:</p>
+            <pre><code>tar xzf openfarlink-0.2.0-linux-x86_64.tar.gz
+cd openfarlink-0.2.0-linux-x86_64
+sudo ./ofld install</code></pre>
           </li>
           <li>
             <h3 lang="zh">在第一台设备上创建网络</h3><h3 lang="en">Create a network on the first device</h3>
-            <pre><code>ofl create home
-ofl invite</code></pre>
+            <p lang="zh">在桌面程序中点“创建网络”，或运行：</p>
+            <p lang="en">Click "Create network" in the desktop app, or run:</p>
+            <pre><code>ofl create home</code></pre>
           </li>
           <li>
-            <h3 lang="zh">加入并批准</h3><h3 lang="en">Join and approve</h3>
-            <p lang="zh">在新设备上用邀请链接加入，再回到第一台设备，核对两边指纹一致后批准。</p>
-            <p lang="en">Join from the new device with the invite link, then approve it on the first device after checking the fingerprints match.</p>
-            <pre><code lang="zh">ofl join "&lt;邀请链接&gt;"   <span class="comment"># 在新设备上</span>
-ofl approve &lt;指纹&gt;      <span class="comment"># 在第一台设备上</span></code><code lang="en">ofl join "&lt;invite link&gt;"     <span class="comment"># on the new device</span>
-ofl approve &lt;fingerprint&gt;    <span class="comment"># on the first device</span></code></pre>
+            <h3 lang="zh">用短码添加设备</h3><h3 lang="en">Add a device with a code</h3>
+            <p lang="zh">在第一台设备上点“邀请设备”，选“用短码添加”，再到新设备上点“加入网络”，输入显示的 10 位数字。命令行是：</p>
+            <p lang="en">On the first device, click "Invite device", then "Add with a code". On the new device, click "Join network" and enter the 10 digits. On the command line:</p>
+            <pre><code lang="zh">ofl invite --code     <span class="comment"># 在第一台设备上</span>
+ofl join &lt;短码&gt;       <span class="comment"># 在新设备上</span></code><code lang="en">ofl invite --code     <span class="comment"># on the first device</span>
+ofl join &lt;code&gt;       <span class="comment"># on the new device</span></code></pre>
+            <p class="below" lang="zh">新设备不在手边时，改用邀请链接，对方加入后由你核对指纹并批准。</p>
+            <p class="below" lang="en">If the new device isn't at hand, send an invite link instead, then check the fingerprint and approve it.</p>
           </li>
           <li>
             <h3 lang="zh">查看连接情况</h3><h3 lang="en">Check the connections</h3>
-            <p lang="zh">显示每台设备的虚拟 IP、名字，以及是直连还是经谁转发。</p>
-            <p lang="en">Shows each device's virtual IP, name, and whether it is direct or relayed through whom.</p>
+            <p lang="zh">桌面程序和命令行都会显示每台设备的虚拟 IP、名字，以及是直连还是经谁转发。</p>
+            <p lang="en">The app and the command line show each device's virtual IP, name, and whether it is direct or relayed through whom.</p>
             <pre><code>ofl status</code></pre>
           </li>
         </ol>
