@@ -8,15 +8,22 @@
 </head>
 <body>
   <aside>
-    <div class="brand">OpenFarLink</div>
-    <div id="me" class="me"></div>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="5" cy="14" r="3" fill="#6f9bff"/><circle cx="15" cy="6" r="3" fill="#4cc47f"/>
+        <path d="M7.5 12.2 12.5 7.8" stroke="#e7ebf2" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      OpenFarLink
+    </div>
+    <div id="me"></div>
+    <div class="side-title" id="nets-title"></div>
     <nav id="networks"></nav>
     <div id="joins"></div>
     <div class="aside-actions">
       <button id="create">创建网络</button>
-      <button id="join" class="secondary">加入网络</button>
-      <button id="lang" class="link"></button>
+      <button id="join" class="ghost">加入网络</button>
     </div>
+    <button id="lang" class="link"></button>
   </aside>
   <main>
     <div id="banner"></div>
