@@ -4,7 +4,7 @@
 
 **Your devices, wherever they are, on one private LAN. No accounts, no servers to run.**
 
-English | [简体中文](README.md) | [Website](https://ksamwang.github.io/OpenFarLink/)
+English | [简体中文](README.md) | [Website](https://openfar.link/)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 ![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)

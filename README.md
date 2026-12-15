@@ -4,7 +4,7 @@
 
 **把你在各地的设备连成一个局域网。不需要账号，也不需要自己搭服务器。**
 
-[English](README.en.md) | 简体中文 | [项目主页](https://ksamwang.github.io/OpenFarLink/)
+[English](README.en.md) | 简体中文 | [项目主页](https://openfar.link/)
 
 [![许可证：MIT 或 Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#许可证)
 ![平台：Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
