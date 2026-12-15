@@ -34,6 +34,7 @@ data-encoding = "2"
 fastrand = "2"
 if-addrs = "0.16"
 idna = "1"
+jni = "0.21"
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
 portmapper = { version = "0.20", default-features = false }
 prost = "0.14"

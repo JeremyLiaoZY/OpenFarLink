@@ -943,6 +943,7 @@ OpenFarLink/
 │  ├─ ofl-node        节点的完整逻辑，组合以上模块，不涉及操作系统集成
 │  ├─ ofl-api         ofld 与 ofl 之间的本地接口
 │  ├─ ofl-daemon      后台服务 ofld：系统服务、网卡、防火墙、日志
+│  ├─ ofl-android     安卓端的 Rust 部分，见 ANDROID.md
 │  └─ ofl-cli         命令行 ofl
 ├─ tests/             多节点与 NAT 集成测试
 └─ docs/
