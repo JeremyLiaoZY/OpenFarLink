@@ -39,11 +39,15 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn roll(&mut self, now: u64) {
+    /// 进入新的周期时清零。读取用量前也要调用：用量已满时不再有新的流量，不会经其他途径清零。
+    /// 返回是否进入了新的周期。
+    pub fn roll(&mut self, now: u64) -> bool {
         let period = now / (30 * 86_400);
-        if period != self.period {
+        let new = period != self.period;
+        if new {
             *self = Self { period, ..Self::default() };
         }
+        new
     }
 
     pub fn add(&mut self, bytes: u64, now: u64) {

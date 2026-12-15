@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use noq::{
@@ -82,17 +86,50 @@ impl Transport {
     }
 
     /// 等待下一个传入连接的握手。端点关闭后返回 `None`。
-    pub async fn accept(&self) -> Option<impl Future<Output = anyhow::Result<Connection>> + Send + use<>> {
+    pub async fn accept(&self) -> Option<Handshake> {
         let incoming = self.endpoint.accept().await?;
-        Some(async move {
-            Ok(tokio::time::timeout(CONNECT_TIMEOUT, incoming).await.context("QUIC 握手超时")??)
-        })
+        let source = match self.mux.route_of(incoming.remote_address()) {
+            Some(Route::Direct { addr, .. } | Route::Tcp { addr, .. }) => Some(addr.ip()),
+            _ => None,
+        };
+        Some(Handshake { incoming, source, mux: self.mux.clone() })
     }
 
     /// 通知所有对端后关闭。
     pub async fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
         let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
+    }
+}
+
+/// 尚未完成握手的传入连接。丢弃时拒绝对方。
+pub struct Handshake {
+    incoming: noq::Incoming,
+    source: Option<IpAddr>,
+    mux: Arc<Mux>,
+}
+
+impl Handshake {
+    /// 对方是否已证明能收到发往其来源地址的包。未证明时，来源可能是伪造的。
+    pub fn validated(&self) -> bool {
+        self.incoming.remote_address_validated()
+    }
+
+    /// 来源 IP。经转发连入时为 `None`。
+    pub fn source(&self) -> Option<IpAddr> {
+        self.source
+    }
+
+    /// 要求对方先证明来源地址。对方会自动重试，多用一个往返，本机不保留任何状态。
+    pub fn retry(self) {
+        let _ = self.incoming.retry();
+    }
+
+    pub async fn complete(self) -> anyhow::Result<Connection> {
+        let virt = self.incoming.remote_address();
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.incoming).await.context("QUIC 握手超时")??;
+        self.mux.confirm(virt);
+        Ok(conn)
     }
 }
 

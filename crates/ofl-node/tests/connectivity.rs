@@ -178,7 +178,7 @@ async fn accepts_path_on_extra_socket() {
     let extra_a = a.mux.add_socket(local).unwrap();
     let extra_b = b.mux.add_socket(local).unwrap();
     let server = b.clone();
-    let accepted = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+    let accepted = tokio::spawn(async move { server.accept().await.unwrap().complete().await.unwrap() });
     let first = Route::Direct { sock: extra_a, addr: b.mux.socket_addr(extra_b).unwrap() };
 
     // 对方密钥与预期不符时，握手失败
@@ -188,7 +188,7 @@ async fn accepts_path_on_extra_socket() {
     let _ = accepted.await;
 
     let server = b.clone();
-    let accepted = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+    let accepted = tokio::spawn(async move { server.accept().await.unwrap().complete().await.unwrap() });
     let conn = a.connect(&ka, first, kb.public(), ALPN_PEER).await.unwrap();
     let remote = accepted.await.unwrap();
 

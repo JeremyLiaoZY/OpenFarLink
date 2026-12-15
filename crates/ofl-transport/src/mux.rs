@@ -105,6 +105,8 @@ struct Entry {
     /// 若交给系统选择，对方会因来源不符而丢弃。
     reply_from: Option<IpAddr>,
     incoming: bool,
+    /// 由本机发起，或对方已完成握手。其余的来源可能是伪造的，空间不足时先回收。
+    confirmed: bool,
     created: Instant,
 }
 
@@ -135,18 +137,24 @@ impl RouteTable {
         let id = self.next;
         self.next += 1;
         self.ids.insert(route, id);
-        let incoming = received_at.is_some();
-        let entry =
-            Entry { route, used: self.clock, reply_from: received_at, incoming, created: Instant::now() };
+        let (incoming, created) = (received_at.is_some(), Instant::now());
+        let entry = Entry {
+            route,
+            used: self.clock,
+            reply_from: received_at,
+            incoming,
+            confirmed: !incoming,
+            created,
+        };
         self.routes.insert(id, entry);
         id
     }
 
-    /// 正在使用的连接有持续的保活流量，不会被选中。
+    /// 先回收未确认的来源，再回收最久未使用的。正在使用的连接因此不会被伪造的来源挤掉。
     fn evict(&mut self) {
-        let mut ages: Vec<_> = self.routes.iter().map(|(id, e)| (e.used, *id)).collect();
+        let mut ages: Vec<_> = self.routes.iter().map(|(id, e)| (e.confirmed, e.used, *id)).collect();
         ages.sort_unstable();
-        for (_, id) in &ages[..ages.len() / 4] {
+        for (_, _, id) in &ages[..ages.len() / 4] {
             if let Some(entry) = self.routes.remove(id) {
                 self.ids.remove(&entry.route);
             }
@@ -271,6 +279,14 @@ impl Mux {
         let id = self.routes.lock().unwrap().id(route, received_at);
         let ip = Ipv6Addr::from((0xfdff_6f66_6c00_0000u128 << 64) | id as u128);
         SocketAddrV6::new(ip, 1, 0, 0).into()
+    }
+
+    /// 对方已在该地址上完成握手或路径验证，来源不是伪造的。
+    pub(crate) fn confirm(&self, virt: SocketAddr) {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(e) = route_id(virt).and_then(|id| routes.routes.get_mut(&id)) {
+            e.confirmed = true;
+        }
     }
 
     pub fn route_of(&self, virt: SocketAddr) -> Option<Route> {
@@ -618,6 +634,23 @@ mod tests {
         }
         assert_eq!(mux.route_of(virt_a), Some(a));
         assert_eq!(mux.route_of(virt_old), None);
+        assert!(mux.routes.lock().unwrap().routes.len() <= MAX_ROUTES);
+    }
+
+    /// 伪造来源的大量小包不能挤掉已完成握手、暂时没有收到包的连接。
+    #[tokio::test]
+    async fn spoofed_sources_do_not_evict_connections() {
+        let (mux, _rx) = Mux::bind(&["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let here = Some("127.0.0.1".parse().unwrap());
+        let peer = Route::Direct { sock: 0, addr: "1.1.1.1:1".parse().unwrap() };
+        let virt = mux.virt_at(peer, here);
+        mux.confirm(virt);
+        for i in 0..MAX_ROUTES as u32 * 3 {
+            let ip = std::net::Ipv4Addr::from(0x0300_0000 + i);
+            mux.virt_at(Route::Direct { sock: 0, addr: (ip, 9).into() }, here);
+        }
+        assert_eq!(mux.route_of(virt), Some(peer));
+        assert_eq!(mux.virt_at(peer, here), virt, "编号不变，连接不会中断");
         assert!(mux.routes.lock().unwrap().routes.len() <= MAX_ROUTES);
     }
 

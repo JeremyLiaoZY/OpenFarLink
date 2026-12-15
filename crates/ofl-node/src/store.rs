@@ -135,15 +135,26 @@ impl Store {
         let dir = self.network_dir(id);
         fs::create_dir_all(&dir)?;
         let root_path = dir.join("root.key");
-        match root {
-            Some(root) if !root_path.exists() => root.save(&root_path)?,
-            None if root_path.exists() => fs::remove_file(root_path)?,
-            _ => {}
+        // 这里不删除网络密钥，只能由用户确认备份后经 `remove_root` 删除
+        if let Some(root) = root
+            && !root_path.exists()
+        {
+            root.save(&root_path)?;
         }
         let local = Local { keys: keys.iter().map(|k| *k.as_bytes()).collect() };
         write(&dir.join("local.json"), &serde_json::to_vec(&local)?)?;
         write(&dir.join("records"), &RecordFile { records }.encode_to_vec())?;
         Ok(())
+    }
+
+    pub fn remove_root(&self, id: &PublicKey) -> anyhow::Result<()> {
+        let path = self.network_dir(id).join("root.key");
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("无法删除网络密钥 {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn remove_network(&self, id: &PublicKey) -> anyhow::Result<()> {

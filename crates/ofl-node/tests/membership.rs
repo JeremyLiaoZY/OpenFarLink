@@ -280,7 +280,11 @@ async fn impostors_are_rejected() {
         {
             match m.kind.unwrap() {
                 control::Kind::Refused(r) => refused = r.records.is_empty(),
-                control::Kind::Records(_) | control::Kind::Digest(_) | control::Kind::Synced(_) => {
+                // 凭证含有设备名和虚拟 IP，也不能发给未证明身份的对方
+                control::Kind::Credential(_)
+                | control::Kind::Records(_)
+                | control::Kind::Digest(_)
+                | control::Kind::Synced(_) => {
                     panic!("向非成员发送了网络内容")
                 }
                 _ => {}
@@ -390,4 +394,102 @@ async fn subnet_requests() {
     // 没有单独设置时，沿用 subnet-routing：转发已批准的全部网段
     b.node.update_settings(|s| _ = s.shared_subnets.remove(&net.to_string())).unwrap();
     until("沿用已批准的网段", 15, || offered(&[lan])).await;
+}
+
+fn dialer() -> Transport {
+    Transport::bind(&["127.0.0.1:0".parse().unwrap()], &[]).unwrap().0
+}
+
+/// 没有通过验证的连接断开后，它打开的流不留下任何任务。
+#[tokio::test(flavor = "multi_thread")]
+async fn unverified_streams_do_not_leak() {
+    let a = device("a").await;
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = tasks();
+    for _ in 0..3 {
+        let t = dialer();
+        let route = Route::Direct { sock: 0, addr: addr(&a) };
+        let conn = t.connect(&SecretKey::generate(), route, a.node.id(), ALPN_PEER).await.unwrap();
+        for _ in 0..50 {
+            let (mut tx, _rx) = conn.open_bi().await.unwrap();
+            tx.write_all(&[0]).await.unwrap();
+            std::mem::forget((tx, _rx));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tasks() > before + 40, "流应已被接受");
+        conn.close(0u32.into(), b"");
+        t.close().await;
+    }
+    until("任务全部结束", 10, || tasks() < before + 20).await;
+}
+
+/// 伪造来源的握手占满名额时，真实的设备仍能连入。
+#[tokio::test(flavor = "multi_thread")]
+async fn spoofed_handshakes_do_not_block_others() {
+    let a = device("a").await;
+    // 截取真实的首包，由不会回应的地址发出，与伪造来源的效果相同
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fake = Route::Direct { sock: 0, addr: sink.local_addr().unwrap() };
+    let mut dialers = Vec::new();
+    for _ in 0..80 {
+        let (t, id) = (dialer(), a.node.id());
+        // 保持拨号，中止时会发出关闭连接的包，使对方提前释放名额
+        dialers.push(tokio::spawn(async move {
+            let _ = t.connect(&SecretKey::generate(), fake, id, ALPN_PEER).await;
+        }));
+    }
+    // 首包第 6 字节起是目标连接 ID，同一连接的首包可能分为多个
+    let (mut seen, mut buf) = (std::collections::HashSet::new(), vec![0; 2000]);
+    while seen.len() < dialers.len() {
+        let (n, _) = sink.recv_from(&mut buf).await.unwrap();
+        seen.insert(buf[6..14].to_vec());
+        sink.send_to(&buf[..n], addr(&a)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let route = Route::Direct { sock: 0, addr: addr(&a) };
+    let real = dialer();
+    let key = SecretKey::generate();
+    let connect = real.connect(&key, route, a.node.id(), ALPN_PEER);
+    tokio::time::timeout(Duration::from_secs(3), connect).await.expect("应能连入").unwrap();
+}
+
+/// 同时修改不同的设置，互不覆盖。
+#[test]
+fn concurrent_settings_are_all_kept() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = TempDir::new();
+    let a = runtime.block_on(device_at("a", &dir.0));
+    let before = a.node.settings().strangers_monthly_mb;
+    let node = &a.node;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| (0..50).for_each(|_| node.update_settings(|s| s.strangers_monthly_mb += 1).unwrap()));
+        }
+    });
+    assert_eq!(a.node.settings().strangers_monthly_mb, before + 200);
+    let saved: ofl_node::Settings = ofl_node::Store::open(&dir.0).unwrap().read("settings.json").unwrap();
+    assert_eq!(saved.strangers_monthly_mb, before + 200);
+}
+
+/// 检查和修改规则之间不会插入其他修改；检查不通过时规则不变。
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_checks_are_atomic() {
+    let a = device("a").await;
+    let net = a.node.create_network("home", None).unwrap();
+    let version = || a.node.networks().view(&net).unwrap().policy.version;
+    let start = version();
+    let saved: usize = std::thread::scope(|s| {
+        let save = || {
+            let result = a.node.try_set_policy(&net, |p| {
+                anyhow::ensure!(p.version == start, "已被修改");
+                p.default_deny = true;
+                Ok(())
+            });
+            usize::from(result.is_ok())
+        };
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(save)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    assert_eq!((saved, version()), (1, start + 1), "基于同一版本的修改只有一个成功");
 }

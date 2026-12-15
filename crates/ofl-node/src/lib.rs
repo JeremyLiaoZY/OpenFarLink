@@ -33,7 +33,7 @@ use noq::Connection;
 use ofl_assist::Assist;
 use ofl_discovery::Directory;
 use ofl_identity::{
-    NodeRef, PublicKey, SecretKey, SignedRecord, View, random,
+    NodeRef, PublicKey, SecretKey, SignedRecord, Subnet, View, random,
     record::{Policy, RelayMode},
     state::ipv6_prefix,
 };
@@ -41,10 +41,10 @@ use ofl_proto::{
     ALPN_DHT, ALPN_NODE, ALPN_PEER,
     probe::{self, SessionId},
 };
-use ofl_transport::{ProbeIn, SockId, Transport, alpn, peer_key};
+use ofl_transport::{ProbeIn, SockId, SourceLimit, SourcePermit, Transport, alpn, peer_key};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{AbortHandle, JoinSet},
 };
 
@@ -66,12 +66,17 @@ pub use crate::{
 };
 pub use ofl_assist::Region;
 
-/// 同时等待验证身份的设备连接上限。
-const MAX_UNVERIFIED: usize = 64;
+/// 来源地址未经验证的连接，同时等待握手和验证身份的上限。来源可以伪造，因此名额单独计算，
+/// 用完后先要求对方证明能收到回包（QUIC Retry），不影响真实的设备。
+const MAX_UNVALIDATED: usize = 32;
+/// 来源地址已验证的连接，同时等待握手和验证身份的上限，以及其中来自同一来源的上限。
+const MAX_UNVERIFIED: usize = 256;
+const MAX_UNVERIFIED_PER_SOURCE: usize = 16;
 /// 同时服务的节点协议连接上限。
 const MAX_NODE_CONNS: usize = 1024;
 /// 同时处理的 DHT 连接。每条连接只用于少量请求，很快关闭。
 const MAX_DHT_CONNS: usize = 512;
+const MAX_DHT_PER_SOURCE: usize = 32;
 /// 转发失败后，隔多久再使用该转发者。
 const RELAY_RETRY: Duration = Duration::from_secs(60);
 const CACHE_INTERVAL: Duration = Duration::from_secs(60);
@@ -207,6 +212,8 @@ pub(crate) struct Inner {
     postponed: Mutex<HashSet<PublicKey>>,
     firewall: acl::Firewall,
     broadcasts: broadcast::Limiter,
+    /// 修改设置时持有，使读取、修改和保存成为一个整体。
+    settings_write: Mutex<()>,
     local_password: String,
     dht: dht::State,
     packets: mpsc::Sender<Incoming>,
@@ -499,6 +506,7 @@ impl Node {
             postponed: Mutex::default(),
             firewall: acl::Firewall::default(),
             broadcasts: broadcast::Limiter::default(),
+            settings_write: Mutex::default(),
             local_password,
             dht: dht::State::new(),
             packets,
@@ -597,8 +605,21 @@ impl Node {
 
     /// 修改并保存设置，立即生效。
     pub fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        self.try_update_settings(|s| {
+            change(s);
+            Ok(())
+        })
+    }
+
+    /// 同上。`change` 返回错误时设置不变。读取、修改和保存期间不会有其他修改插入，
+    /// 因此新值应以传入的设置为基础，不要另行读取。
+    pub fn try_update_settings(
+        &self,
+        change: impl FnOnce(&mut Settings) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _writing = self.inner.settings_write.lock().unwrap();
         let mut settings = self.settings();
-        change(&mut settings);
+        change(&mut settings)?;
         settings.validate()?;
         if let Some(store) = &self.inner.store {
             store.write("settings.json", &settings)?;
@@ -719,22 +740,29 @@ impl Node {
     }
 
     pub fn create_network(&self, name: &str, range: Option<(Ipv4Addr, u8)>) -> anyhow::Result<PublicKey> {
-        let range = range.unwrap_or_else(|| self.pick_range());
+        let range = match range {
+            Some(r) => r,
+            None => self.pick_range().context("没有可自动分配的网段，请手动指定")?,
+        };
         self.inner.networks.create(name, &self.settings().device_name, range)
     }
 
-    /// 随机选取不与本机现有地址重叠的网段。
-    fn pick_range(&self) -> (Ipv4Addr, u8) {
-        let used: Vec<_> = if_addrs::get_if_addrs().unwrap_or_default().iter().map(|i| i.ip()).collect();
-        loop {
-            // 避开 10.0.x.0 等常见网段
-            let net = [10, fastrand::u8(16..=239), fastrand::u8(1..=254)];
-            let clash = used.iter().any(|ip| matches!(ip, IpAddr::V4(ip) if ip.octets()[..2] == net[..2]));
-            let ip = Ipv4Addr::new(net[0], net[1], net[2], 0);
-            if !clash && !self.inner.is_virtual(ip.into()) {
-                return (ip, 24);
+    /// 随机选取不与本机现有地址和已加入的网络重叠的网段。
+    fn pick_range(&self) -> Option<(Ipv4Addr, u8)> {
+        let mut used = self
+            .inner
+            .networks
+            .each(|_, n| n.view.genesis.as_ref().map(|g| Subnet { ip: g.ipv4, prefix: g.prefix }));
+        for i in if_addrs::get_if_addrs().unwrap_or_default() {
+            if let if_addrs::IfAddr::V4(a) = i.addr {
+                // 附近的网段也可能在用，至少避开所在的 /16
+                let prefix = u32::from(a.netmask).count_ones().min(16);
+                let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+                used.push(Some(Subnet { ip: u32::from(a.ip) & mask, prefix }));
             }
         }
+        let used: Vec<_> = used.into_iter().flatten().collect();
+        free_range(&used, fastrand::u32(..))
     }
 
     fn finish(&self, network: &PublicKey, issued: Issued) {
@@ -807,9 +835,9 @@ impl Node {
     }
 
     pub fn remove_member(&self, network: &PublicKey, device: &PublicKey) -> anyhow::Result<()> {
-        let issued = self.inner.networks.remove_member(network, device)?;
+        let (issued, rotated) = self.inner.networks.remove_member(network, device)?;
         self.finish(network, issued);
-        Ok(())
+        rotated
     }
 
     pub fn update_member(
@@ -824,6 +852,18 @@ impl Node {
     }
 
     pub fn set_policy(&self, network: &PublicKey, change: impl FnOnce(&mut Policy)) -> anyhow::Result<()> {
+        self.try_set_policy(network, |p| {
+            change(p);
+            Ok(())
+        })
+    }
+
+    /// 同上。依赖当前规则的检查应放在 `change` 中，返回错误时规则不变。
+    pub fn try_set_policy(
+        &self,
+        network: &PublicKey,
+        change: impl FnOnce(&mut Policy) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let issued = self.inner.networks.set_policy(network, change)?;
         self.finish(network, issued);
         Ok(())
@@ -843,9 +883,9 @@ impl Node {
         compromised: bool,
     ) -> anyhow::Result<()> {
         let root = SecretKey::from_phrase(phrase)?;
-        let issued = self.inner.networks.revoke_admin(network, &root, device, compromised)?;
+        let (issued, renewed) = self.inner.networks.revoke_admin(network, &root, device, compromised)?;
         self.finish(network, issued);
-        Ok(())
+        renewed
     }
 
     /// 告知网络环境有变化，立即重新观测和寻找路径。
@@ -859,6 +899,20 @@ impl Node {
         self.inner.tasks.lock().unwrap().abort_all();
         self.inner.transport.close().await;
     }
+}
+
+/// 从 `start` 决定的位置起，依次查找不与 `used` 重叠的 /24。优先使用 10.16–239.x，
+/// 避开 10.0.x 等常见网段；本机局域网占用整个 10.0.0.0/8 时，改用其他私有网段。
+fn free_range(used: &[Subnet], start: u32) -> Option<(Ipv4Addr, u8)> {
+    let pools = [([10, 16], 224 * 256), ([172, 16], 16 * 256), ([192, 168], 256)];
+    pools.iter().find_map(|&([a, b], count)| {
+        (0..count).map(|i| (start % count + i) % count).find_map(|i| {
+            let ip = u32::from(Ipv4Addr::new(a, b, 0, 0)) + (i << 8);
+            let free =
+                !matches!(i % 256, 0 | 255) && !used.iter().any(|s| s.overlaps(&Subnet { ip, prefix: 24 }));
+            free.then(|| (ip.into(), 24))
+        })
+    })
 }
 
 /// 把探测包分发给地址查询服务、地址查询的发起者或对应的打洞会话。
@@ -880,6 +934,7 @@ async fn dispatch_probes(inner: Arc<Inner>, mut probes: mpsc::Receiver<ProbeIn>)
 
 /// 同时连接的 TCP 通道上限。
 const MAX_TCP_LINKS: usize = 1024;
+const MAX_TCP_PER_SOURCE: usize = 64;
 
 /// 在与 UDP 相同的端口上监听 TCP（设计文档 6.8）。失败不影响启动。
 async fn tcp_listeners(config: &Config, port: u16) -> Vec<tokio::net::TcpListener> {
@@ -911,34 +966,63 @@ async fn tcp_listeners(config: &Config, port: u16) -> Vec<tokio::net::TcpListene
 }
 
 async fn accept_tcp(inner: Arc<Inner>, listener: tokio::net::TcpListener) {
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_LINKS));
+    let slots = Arc::new(Semaphore::new(MAX_TCP_LINKS));
+    let sources = SourceLimit::new(MAX_TCP_PER_SOURCE);
     loop {
         let Ok((tcp, from)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+        let Some(source) = sources.acquire(from.ip()) else { continue };
         let mux = inner.transport.mux.clone();
         inner.spawn(async move {
             match ofl_transport::accept_stream(&mux, tcp, from).await {
                 Ok(mut link) => link.closed().await,
                 Err(e) => tracing::debug!("来自 {from} 的 TCP 连接无效：{e:#}"),
             }
-            drop(slot);
+            drop((slot, source));
         });
     }
 }
 
+/// 传入连接在握手和验证身份期间占用的名额。
+pub(crate) type Slot = (OwnedSemaphorePermit, Option<SourcePermit>);
+
 async fn accept_loop(inner: Arc<Inner>) {
+    let unvalidated = Arc::new(Semaphore::new(MAX_UNVALIDATED));
     let unverified = Arc::new(Semaphore::new(MAX_UNVERIFIED));
+    let sources = SourceLimit::new(MAX_UNVERIFIED_PER_SOURCE);
     let nodes = Arc::new(Semaphore::new(MAX_NODE_CONNS));
     let dhts = Arc::new(Semaphore::new(MAX_DHT_CONNS));
+    let dht_sources = SourceLimit::new(MAX_DHT_PER_SOURCE);
     while let Some(handshake) = inner.transport.accept().await {
-        let Ok(permit) = unverified.clone().try_acquire_owned() else { continue };
-        let (me, nodes, dhts) = (inner.clone(), nodes.clone(), dhts.clone());
+        let permit: Slot = if handshake.validated() {
+            let Ok(permit) = unverified.clone().try_acquire_owned() else { continue };
+            // 经转发连入时看不到来源 IP，由转发者限制
+            let source = match handshake.source() {
+                Some(ip) => match sources.acquire(ip) {
+                    Some(s) => Some(s),
+                    None => continue,
+                },
+                None => None,
+            };
+            (permit, source)
+        } else {
+            match unvalidated.clone().try_acquire_owned() {
+                Ok(permit) => (permit, None),
+                Err(_) => {
+                    handshake.retry();
+                    continue;
+                }
+            }
+        };
+        let (me, nodes, dhts, dht_sources) =
+            (inner.clone(), nodes.clone(), dhts.clone(), dht_sources.clone());
         inner.spawn(async move {
             let result = async {
-                let conn = handshake.await?;
+                let source = handshake.source();
+                let conn = handshake.complete().await?;
                 match alpn(&conn).as_deref() {
                     Some(ALPN_PEER) => accept_peer(&me, conn, permit).await,
                     Some(ALPN_NODE) => {
@@ -951,7 +1035,9 @@ async fn accept_loop(inner: Arc<Inner>) {
                     }
                     Some(ALPN_DHT) => {
                         drop(permit);
-                        let Ok(_permit) = dhts.try_acquire() else {
+                        let permit =
+                            dhts.try_acquire().ok().zip(source.and_then(|ip| dht_sources.acquire(ip)));
+                        let Some(_permit) = permit else {
                             conn.close(1u32.into(), b"busy");
                             return Ok(());
                         };
@@ -970,24 +1056,13 @@ async fn accept_loop(inner: Arc<Inner>) {
     }
 }
 
-async fn accept_peer(
-    inner: &Arc<Inner>,
-    conn: Connection,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> anyhow::Result<()> {
+async fn accept_peer(inner: &Arc<Inner>, conn: Connection, slot: Slot) -> anyhow::Result<()> {
     let id = peer_key(&conn).context("对方没有出示公钥")?;
     if id == inner.networks.me() {
         conn.close(2u32.into(), b"same key");
         bail!("对方使用了与本机相同的设备密钥，可能是克隆的磁盘");
     }
-    // 验证期限过后，连接要么已通过验证，要么已断开
-    let release = inner.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(11)).await;
-        drop(permit);
-    });
-    let result = session::run(inner.clone(), conn, id).await;
-    release.abort();
-    result
+    session::run(inner.clone(), conn, id, Some(slot)).await
 }
 
 /// 网络状态变化后调整连接，并完成管理员的日常工作。
@@ -1106,5 +1181,25 @@ fn owner(view: &View, routes: &HashMap<IpAddr, PublicKey>, ip: IpAddr) -> Option
         (Some(d), _) => Some(*d),
         (None, IpAddr::V4(v4)) => view.subnet_owner(v4).map(|m| m.device),
         (None, IpAddr::V6(_)) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_range_always_ends() {
+        let net = |s: &str| s.parse::<Subnet>().unwrap();
+        let pick = |used: &[Subnet]| free_range(used, fastrand::u32(..)).map(|(ip, _)| ip.octets());
+        assert!(matches!(pick(&[]), Some([10, 16..=239, 1..=254, 0])));
+        assert!(matches!(pick(&[net("10.0.0.0/8")]), Some([172, 16..=31, 1..=254, 0])));
+        assert!(matches!(pick(&[net("10.0.0.0/8"), net("172.16.0.0/12")]), Some([192, 168, 1..=254, 0])));
+        let all = [net("10.0.0.0/8"), net("172.16.0.0/12"), net("192.168.0.0/16")];
+        assert_eq!(pick(&all), None);
+        // 只剩一个可用时也能找到
+        let used: Vec<_> =
+            (1..=254).filter(|i| *i != 77).map(|i| net(&format!("192.168.{i}.0/24"))).collect();
+        assert_eq!(pick(&[&all[..2], &used].concat()), Some([192, 168, 77, 0]));
     }
 }

@@ -30,6 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// 一条传入连接最多处理的请求数。一次查找只向每个节点发一两个请求。
 const MAX_REQUESTS: usize = 64;
+/// 连接空闲这么久后关闭。一次查找中的后续请求会很快到来。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 参与者重新查找自己附近的节点，保持路由表为最新。
 const REFRESH: Duration = Duration::from_secs(900);
 /// 路由表很空时更频繁地补充：从 5 秒开始逐次加倍，最长 1 分钟。刚加入时名单可能还很少。
@@ -403,7 +405,7 @@ pub async fn serve(inner: Arc<Inner>, conn: Connection) -> anyhow::Result<()> {
         return Ok(());
     };
     for _ in 0..MAX_REQUESTS {
-        let (mut send, mut recv) = conn.accept_bi().await?;
+        let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, conn.accept_bi()).await??;
         let req: DhtRequest = tokio::time::timeout(REQUEST_TIMEOUT, recv_message(&mut recv)).await??;
         let Some(response) = inner.dht_answer(addr.ip(), &req) else {
             conn.close(4u32.into(), b"not participating");

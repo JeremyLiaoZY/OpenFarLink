@@ -26,7 +26,7 @@ use ofl_transport::{Paths, Reassembler, recv_message, send_message, split};
 use ring::hmac;
 use tokio::sync::{mpsc, watch};
 
-use crate::{Incoming, Inner, acl, coordinate::Carrier, helper};
+use crate::{Incoming, Inner, Slot, acl, coordinate::Carrier, helper};
 
 /// 端口转发：等待对方答复，以及对方连接本机端口的时间。
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,6 +38,8 @@ const RETRY_REFUSED: Duration = Duration::from_secs(60);
 /// 定期核对，补上可能遗漏的推送。
 const DIGEST_INTERVAL: Duration = Duration::from_secs(300);
 const QUEUE: usize = 4096;
+/// 拒绝对方时附带的记录上限。
+const MAX_PROOF: usize = 16;
 /// 网络序号在数据报中占一个字节。
 const MAX_INDEX: usize = 250;
 
@@ -209,7 +211,7 @@ impl Session {
         self.post(Kind::Credential(Records { network: index as u32, records }));
     }
 
-    fn refuse(&self, inner: &Inner, index: usize, network: &PublicKey, standing: Option<Standing>) {
+    fn refuse(&self, index: usize, standing: Option<Standing>, proof: Vec<SignedRecord>) {
         let reason = match standing {
             Some(Standing::Revoked) => RefuseReason::Revoked,
             Some(Standing::Expired) => RefuseReason::Expired,
@@ -217,11 +219,10 @@ impl Session {
             Some(_) => RefuseReason::NotMember,
             None => RefuseReason::Left,
         };
-        let proof = inner.networks.with(network, |n| n.view.removal_proof(&n.set, &self.peer));
         let refused = Refused {
             network: index as u32,
             reason: reason.into(),
-            records: proof.unwrap_or_default().into_iter().take(16).collect(),
+            records: proof.into_iter().take(MAX_PROOF).collect(),
         };
         self.post(Kind::Refused(refused));
     }
@@ -242,7 +243,8 @@ impl Session {
         }
         for (i, network, standing) in refused {
             tracing::info!("关闭与设备 {:?} 在网络 {network:?} 中的通道：{standing:?}", self.peer);
-            self.refuse(inner, i, &network, standing);
+            let proof = inner.networks.with(&network, |n| n.view.removal_proof(&n.set, &self.peer));
+            self.refuse(i, standing, proof.unwrap_or_default());
         }
         self.propose(inner);
         self.update_open(inner);
@@ -313,13 +315,23 @@ impl Session {
                 let i = m.network as usize;
                 let network = {
                     let s = self.state.lock().unwrap();
-                    s.channels.get(i).filter(|c| c.closed.is_none()).and_then(|c| c.network)
+                    s.channels.get(i).filter(|c| c.closed.is_none() && !c.verified).and_then(|c| c.network)
                 };
                 let Some(network) = network else { return Ok(()) };
-                inner.ingest(&network, &m.records, Some(self.peer));
-                let standing = inner.networks.with(&network, |n| n.view.standing(&self.peer));
+                // 对方此时还是陌生人，只保存能证明其身份的记录
+                let checked = inner.networks.check_credential(&network, &self.peer, &m.records);
+                let (standing, proof) = match checked {
+                    Some(c) => {
+                        inner.broadcast(&network, &c.added, Some(self.peer));
+                        (Some(c.standing), c.removal_proof)
+                    }
+                    None => (None, Vec::new()),
+                };
                 if standing == Some(Standing::Member) {
                     self.state.lock().unwrap().channels[i].verified = true;
+                    if !self.client {
+                        self.send_credential(inner, i, &network);
+                    }
                     if !self.linked.swap(true, Ordering::Relaxed) {
                         inner.peer(self.peer).set_link(self.clone());
                     }
@@ -330,7 +342,7 @@ impl Session {
                         self.peer
                     );
                     self.state.lock().unwrap().channels[i].closed = Some(Closed::ByMe);
-                    self.refuse(inner, i, &network, standing);
+                    self.refuse(i, standing, proof);
                 }
             }
             Kind::Refused(m) => {
@@ -343,7 +355,11 @@ impl Session {
                     network
                 };
                 let Some(network) = network else { return Ok(()) };
-                inner.ingest(&network, &m.records, Some(self.peer));
+                // 附带的记录用来说明本机为何被拒绝，只有成员才会提供，不接受陌生人的
+                let member = inner.networks.with(&network, |n| n.view.standing(&self.peer));
+                if member == Some(Standing::Member) && m.records.len() <= MAX_PROOF {
+                    inner.ingest(&network, &m.records, Some(self.peer));
+                }
                 tracing::warn!(
                     "设备 {:?} 拒绝了本机在网络 {network:?} 中的身份：{:?}",
                     self.peer,
@@ -443,13 +459,10 @@ impl Session {
         }
         s.channels.extend(listed.iter().map(|n| Channel { network: *n, ..Default::default() }));
         drop(s);
-        let common: Vec<_> =
-            listed.iter().enumerate().filter_map(|(i, n)| Some((first + i, (*n)?))).collect();
-        let networks = common.iter().map(|c| c.0 as u32).collect();
+        let known = listed.iter().enumerate().filter(|(_, n)| n.is_some());
+        let networks = known.map(|(i, _)| (first + i) as u32).collect();
+        // 凭证含有设备名等内容，等对方先证明成员身份后再发出。客户端已知道本机是谁
         self.post(Kind::Common(Common { version: control::VERSION, networks }));
-        for (i, network) in common {
-            self.send_credential(inner, i, &network);
-        }
         Ok(())
     }
 
@@ -478,7 +491,13 @@ impl Session {
 }
 
 /// 运行一条设备间连接，直到关闭。`peer` 为对方已在握手中证明的公钥。
-pub async fn run(inner: Arc<Inner>, conn: Connection, peer: PublicKey) -> anyhow::Result<()> {
+/// 传入连接的 `slot` 在对方证明成员身份后归还。
+pub async fn run(
+    inner: Arc<Inner>,
+    conn: Connection,
+    peer: PublicKey,
+    slot: Option<Slot>,
+) -> anyhow::Result<()> {
     let client = conn.side().is_client();
     let (send, recv) = match client {
         true => conn.open_bi().await?,
@@ -506,7 +525,7 @@ pub async fn run(inner: Arc<Inner>, conn: Connection, peer: PublicKey) -> anyhow
         inner.peer(peer).set_link(session.clone());
         session.propose(&inner);
     }
-    let result = drive(&inner, &session, send, recv, outbox).await;
+    let result = drive(&inner, &session, send, recv, outbox, slot).await;
     session.conn.close(0u32.into(), b"done");
     if let Some(p) = inner.existing_peer(&peer) {
         p.clear_link(&session);
@@ -520,6 +539,7 @@ async fn drive(
     mut send: SendStream,
     mut recv: RecvStream,
     mut outbox: mpsc::Receiver<Control>,
+    slot: Option<Slot>,
 ) -> anyhow::Result<()> {
     let writing = async {
         while let Some(m) = outbox.recv().await {
@@ -548,13 +568,15 @@ async fn drive(
         }
     };
     let verifying = async {
-        tokio::time::sleep(VERIFY_TIMEOUT).await;
+        let mut ready = session.ready.subscribe();
+        let _ = tokio::time::timeout(VERIFY_TIMEOUT, ready.wait_for(|r| *r)).await;
         if !session.state.lock().unwrap().channels.iter().any(|c| c.verified) {
             bail!("对方没有证明成员身份");
         }
-        // 通道开放后请对方协助。对方离开又回到网络时重新请求
+        drop(slot);
         std::future::pending().await
     };
+    // 通道开放后请对方协助。对方离开又回到网络时重新请求
     let assisting = async {
         let mut ready = session.ready.subscribe();
         loop {
@@ -617,6 +639,8 @@ async fn accept_stream(inner: Arc<Inner>, session: Arc<Session>, send: SendStrea
         },
         // 失去成员身份后立即停止协助
         _ = revoked => {}
+        // `ready` 由本任务持有的会话保存，连接断开后不会再变化，不能只等它
+        _ = session.conn.closed() => {}
     }
 }
 

@@ -133,6 +133,7 @@ impl Nics {
             if !removed.is_empty() {
                 for a in &removed {
                     tracing::info!("移除虚拟网卡 {}", a.name);
+                    routes.forget(&a.name);
                     if self.dns_config {
                         platform::dns_remove(Some(&a.name)).await;
                     }
@@ -186,6 +187,12 @@ impl Nics {
                 .iter()
                 .map(|s| format!("其他成员发布的网段 {s} 与本机所在局域网重叠，无法访问"))
                 .collect();
+            notices.extend(
+                routes.public.iter().map(|s| format!("其他成员发布的网段 {s} 不是私有地址，未添加路由")),
+            );
+            notices.extend(
+                routes.failed.iter().map(|r| format!("未能添加到网段 {} 的路由，正在重试", r.subnet)),
+            );
             notices.extend(routes.router_error.iter().map(|e| format!("未能为其他成员转发到本机网段：{e}")));
             *self.route_notices.lock().unwrap() = notices;
             settings.borrow_and_update();
