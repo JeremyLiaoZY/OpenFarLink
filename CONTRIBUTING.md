@@ -8,7 +8,7 @@
 
 ### 先开 Issue
 
-项目处于早期开发，协议和数据格式还在变化。修正错别字、改进文档、修复明显的错误，可以直接提交 PR；**新功能、协议或数据格式的改动、较大的重构，请先开 Issue 讨论**，以免你的工作与正在进行的设计冲突。
+修正错别字、改进文档、修复明显的错误，可以直接提交 PR；**新功能、协议或数据格式的改动、较大的重构，请先开 Issue 讨论**，以免你的工作与正在进行的设计冲突。
 
 安全漏洞请不要开公开 Issue，见 [SECURITY.md](SECURITY.md)。
 
@@ -80,7 +80,7 @@ Thank you for your interest in OpenFarLink! By participating you agree to follow
 
 ### Open an issue first
 
-The project is in early development and the protocol and data formats are still changing. Typo fixes, documentation improvements and obvious bug fixes can go straight to a pull request. **For new features, protocol or data-format changes, or larger refactors, please open an issue first** so your work does not collide with ongoing design.
+Typo fixes, documentation improvements and obvious bug fixes can go straight to a pull request. **For new features, protocol or data-format changes, or larger refactors, please open an issue first** so your work does not collide with ongoing design.
 
 Do not report security vulnerabilities in public issues; see [SECURITY.md](SECURITY.md).
 

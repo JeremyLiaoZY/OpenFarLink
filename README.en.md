@@ -7,7 +7,6 @@
 English | [简体中文](README.md) | [Website](https://ksamwang.github.io/OpenFarLink/)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-![Status: early development](https://img.shields.io/badge/status-early%20development-orange)
 ![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-informational)
 
@@ -16,9 +15,6 @@ English | [简体中文](README.md) | [Website](https://ksamwang.github.io/OpenF
 OpenFarLink is a peer-to-peer virtual LAN for personal devices. Install it on the NAS at home, the desktop at the office, the laptop you travel with and the Raspberry Pi at your parents' place, and they behave as if they were plugged into the same router: each gets a fixed virtual IP and a name, and remote desktop, file sharing, SSH and games work unchanged.
 
 There is no account to register and no server you must rent. Every device runs the same program; devices that can be reached from the internet volunteer to help others find each other and, when a direct path is impossible, to forward encrypted traffic. No company sits between you and your network.
-
-> [!WARNING]
-> **Early development.** Windows and Linux builds work and are being tested on real networks, but the code has **not been security-audited**, and the protocol and on-disk formats may still change. Do not rely on it for anything important yet.
 
 ## Contents
 
@@ -208,7 +204,6 @@ The workspace is split into small crates:
 | Public nodes, relaying for strangers, DHT | Done; DHT verified on the real network with five public nodes |
 | Classifying reachability, relaying by introduced devices | Done; the latter verified only in simulation so far |
 | macOS, Android, iOS | Planned after the desktop versions stabilise |
-| Security audit, stable protocol, prebuilt releases | Not yet |
 
 Connection scenarios are tested end to end in a network simulator built on Linux network namespaces, covering stable and symmetric port mapping, unfiltered, address-restricted and port-restricted NATs, router port mapping, packet loss, small MTUs, sleep, power loss and switching networks. See [docs/TESTING.md](docs/TESTING.md).
 
@@ -220,7 +215,7 @@ Connection scenarios are tested end to end in a network simulator built on Linux
 
 ## Contributing
 
-Issues for design discussion and bug reports are welcome, in English or Chinese. The protocol is not stable yet, so please open an issue before starting on a large change.
+Issues for design discussion and bug reports are welcome, in English or Chinese. Please open an issue before starting on a large change.
 
 - [Contributing guide](CONTRIBUTING.md): development setup, checks before submitting, code style and pull requests
 - [Code of Conduct](CODE_OF_CONDUCT.md)

@@ -30,7 +30,7 @@ Devices on v0.2.0 work with devices on v0.1.0; pairing codes need both devices o
 
 ## v0.1.0
 
-首个公开版本，处于早期开发阶段：**未经安全审计，协议和数据格式在 1.0 之前可能不兼容地变化**，请不要用于重要场合。
+首个公开版本。
 
 **下载**：Windows 安装程序（含界面，中英文）、Windows 命令行压缩包、Linux x86_64 和 aarch64 压缩包（glibc 2.17 以上），以及公共节点的容器镜像 `ghcr.io/ksamwang/openfarlink`。各文件的 SHA-256 见 `SHA256SUMS`。
 
@@ -48,7 +48,7 @@ Devices on v0.2.0 work with devices on v0.1.0; pairing codes need both devices o
 
 ---
 
-First public release, in early development: **not security audited; the protocol and data formats may change incompatibly before 1.0**. Please don't rely on it for anything important.
+First public release.
 
 **Downloads**: Windows installer (with the desktop app, English and Chinese), Windows command-line zip, Linux x86_64 and aarch64 tarballs (glibc 2.17 or later), and the public node container image `ghcr.io/ksamwang/openfarlink`. SHA-256 sums are in `SHA256SUMS`.
 

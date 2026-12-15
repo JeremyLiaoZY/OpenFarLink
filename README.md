@@ -7,7 +7,6 @@
 [English](README.en.md) | 简体中文 | [项目主页](https://ksamwang.github.io/OpenFarLink/)
 
 [![许可证：MIT 或 Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#许可证)
-![状态：早期开发](https://img.shields.io/badge/status-early%20development-orange)
 ![平台：Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-informational)
 
@@ -16,9 +15,6 @@
 OpenFarLink 是面向个人设备的对等虚拟局域网。家里的 NAS、公司的电脑、出差带的笔记本、老家的树莓派，装上它以后就像插在同一台路由器上：每台设备有固定的虚拟 IP 和名字，远程桌面、文件共享、SSH、联机游戏都和在家里一样，不需要任何改动。
 
 不用注册账号，也不用租服务器。每台设备运行同一个程序；能从公网访问的设备顺手帮其他设备牵线，实在无法直连时再帮忙转发加密后的数据。你和你的网络之间，没有哪家公司。
-
-> [!WARNING]
-> **早期开发中。** Windows 和 Linux 版本已经可以使用，正在真实网络中测试，但**尚未经过安全审计**，协议和数据格式还可能变化。请暂时不要用于重要场合。
 
 ## 目录
 
@@ -214,7 +210,6 @@ cargo build --release -p ofl-daemon -p ofl-cli
 | 公共节点、为陌生人转发、DHT | 已完成；DHT 已在 5 个公共节点的真实网络中验证 |
 | 判断可达性、经介绍的设备转发 | 已完成；后者目前只在模拟中验证 |
 | macOS、Android、iOS | 计划在桌面端稳定后开发 |
-| 安全审计、稳定的协议、预编译版本 | 尚未进行 |
 
 各种连接场景都在基于 Linux 网络命名空间的模拟器中做端到端测试，涵盖稳定映射和对称 NAT、不过滤、只按 IP 过滤和按 IP 与端口过滤的 NAT、路由器端口映射、丢包、小 MTU、休眠、断电和切换网络。见 [docs/TESTING.md](docs/TESTING.md)。
 
@@ -226,7 +221,7 @@ cargo build --release -p ofl-daemon -p ofl-cli
 
 ## 参与
 
-欢迎通过 Issue 讨论设计、报告问题，中文或英文都可以。协议尚未稳定，开始较大的改动前请先开 Issue 沟通。
+欢迎通过 Issue 讨论设计、报告问题，中文或英文都可以。开始较大的改动前，请先开 Issue 沟通。
 
 - [参与贡献](CONTRIBUTING.md)：开发环境、提交前的检查、代码风格和 PR 流程
 - [行为准则](CODE_OF_CONDUCT.md)

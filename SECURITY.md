@@ -4,7 +4,7 @@
 
 ## 中文
 
-OpenFarLink 是一个对等网络程序：公共节点要接受陌生设备的连接，设备之间转发加密数据。它**尚未经过安全审计**，我们非常重视漏洞报告。
+OpenFarLink 是一个对等网络程序：公共节点要接受陌生设备的连接，设备之间转发加密数据。我们非常重视漏洞报告。
 
 ### 如何报告
 
@@ -29,7 +29,7 @@ OpenFarLink 是一个对等网络程序：公共节点要接受陌生设备的�
 
 ### 受支持的版本
 
-项目处于早期开发，尚无正式发布版。只修复 `main` 分支的最新代码。
+安全修复只针对最新发布版和 `main` 分支的最新代码。
 
 ### 我们特别关心的问题
 
@@ -49,7 +49,7 @@ OpenFarLink 是一个对等网络程序：公共节点要接受陌生设备的�
 
 ## English
 
-OpenFarLink is peer-to-peer software: public nodes accept connections from strangers, and devices relay encrypted traffic for each other. It has **not been security-audited**, so vulnerability reports are very welcome.
+OpenFarLink is peer-to-peer software: public nodes accept connections from strangers, and devices relay encrypted traffic for each other. Vulnerability reports are very welcome.
 
 ### Reporting
 
@@ -74,7 +74,7 @@ Remove real public IPs, device fingerprints, invite links and recovery phrases t
 
 ### Supported versions
 
-The project is in early development and has no releases yet. Only the latest `main` branch receives fixes.
+Security fixes are made only for the latest release and the latest `main` branch.
 
 ### What we care about most
 

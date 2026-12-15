@@ -7,8 +7,6 @@
   --direct: #1e8a5a;
   --relay: #2f6fd6;
   --coord: #8a97a6;
-  --warn: #8a5a00;
-  --warn-bg: #fbf1d9;
   --display: "Bahnschrift", "DIN Alternate", "DIN Next", "Roboto Condensed", "Arial Narrow", sans-serif;
   --body: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
     "Noto Sans CJK SC", sans-serif;
@@ -327,19 +325,6 @@ pre {
     animation: none;
     stroke-dashoffset: 0;
   }
-}
-
-/* 提醒 */
-.notice {
-  background: var(--warn-bg);
-  border-block: 1px solid #ecd9a6;
-  color: var(--warn);
-  font-size: 15px;
-}
-
-.notice p {
-  margin: 0;
-  padding-block: 12px;
 }
 
 /* 正文区块 */
