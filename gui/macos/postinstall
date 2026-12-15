@@ -1,0 +1,11 @@
+#!/bin/sh
+# .pkg 安装后以 root 运行：安装后台服务，然后为当前登录的用户打开界面。$3 为目标磁盘。
+set -e
+
+app="${3%/}/Applications/OpenFarLink.app"
+"$app/Contents/Resources/install.sh" "$app"
+
+user=$(stat -f %Su /dev/console)
+if [ -n "$user" ] && [ "$user" != root ]; then
+	launchctl asuser "$(id -u "$user")" sudo -u "$user" open "$app" || true
+fi

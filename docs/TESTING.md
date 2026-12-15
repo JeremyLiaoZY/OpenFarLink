@@ -62,7 +62,7 @@ sudo python3 tests/netsim/bench.py target/release
 
 ## 真实网络
 
-需要一台有公网 IP 的机器，以及两台处于不同网络的设备，例如家庭宽带和手机热点。以下命令均需管理员权限（Windows 在“以管理员身份运行”的终端中执行，Linux 使用 `sudo`）。`ofld` 和 `ofl` 须放在同一目录，在该目录中执行时，Windows 写作 `.\ofld`，Linux 写作 `./ofld`。
+需要一台有公网 IP 的机器，以及两台处于不同网络的设备，例如家庭宽带和手机热点。以下命令均需管理员权限（Windows 在“以管理员身份运行”的终端中执行，Linux 和 macOS 使用 `sudo`）。`ofld` 和 `ofl` 须放在同一目录，在该目录中执行时，Windows 写作 `.\ofld`，Linux 和 macOS 写作 `./ofld`。
 
 在别的机器上编译 Linux 版时，应限定 glibc 版本，否则旧系统会提示 `GLIBC_2.xx not found`。使用 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)：
 
@@ -133,7 +133,7 @@ ofl approve <指纹>
 | 网络切换 | 保持 SSH 连接，从 Wi-Fi 换到有线 |
 | 休眠唤醒 | 合上笔记本几分钟后再打开 |
 | 移除成员 | 执行 `ofl member remove <设备名>`，对方应立即断开 |
-| 设备名 | `ping <设备名>.<网络名>.ofl.internal`，并确认访问其他网站不受影响 |
+| 设备名 | `ping <设备名>.<网络名>.ofl.internal`，并确认访问其他网站不受影响。macOS 上也可用 `dscacheutil -q host -a name <设备名>.<网络名>.ofl.internal`；`dig` 和 `nslookup` 不读取 `/etc/resolver`，不能用来检查 |
 | 访问控制 | 在界面中改为按需开放后，只有放行的服务能访问；“为什么连不上”的结论与实际一致 |
 | 子网路由 | 在 Linux 设备的界面或 `ofl share` 中共享所在网段，管理员批准后，从另一台设备访问该网段中的打印机或 NAS |
 | 界面权限 | Windows 上在界面中关闭“为其他用户转发”，应弹出管理员确认，确认后生效、取消后不变 |
@@ -146,9 +146,10 @@ ofl approve <指纹>
 
 - Windows：`%ProgramData%\OpenFarLink\ofld.log`，需要管理员权限。
 - Linux：`journalctl -u openfarlink`。
+- macOS：`/Library/Application Support/OpenFarLink/ofld.log`，需要 `sudo`。
 
 **日志含有公网 IP，公开前请先处理。邀请链接和恢复短语不要发给他人或贴到公开场合。**
 
 ### 6. 卸载
 
-`ofld uninstall` 停止并删除服务，保留密钥和网络数据。再次 `install` 后继续使用原来的身份。
+`ofld uninstall` 停止并删除服务，保留密钥和网络数据。再次 `install` 后继续使用原来的身份。macOS 上用安装包安装的，运行 `sudo /Applications/OpenFarLink.app/Contents/Resources/uninstall.sh`，它还会删除 `/usr/local/bin` 中的程序和登录启动项。
