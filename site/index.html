@@ -8,6 +8,8 @@
   <meta property="og:title" content="OpenFarLink">
   <meta property="og:description" content="把你在各地的设备连成一个局域网。不需要账号，也不需要自己搭服务器。">
   <meta property="og:type" content="website">
+  <meta property="og:url" content="https://openfar.link/">
+  <meta property="og:image" content="https://openfar.link/intro.jpg">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <script>
@@ -35,6 +37,7 @@
         OpenFarLink
       </a>
       <nav class="nav" aria-label="页面导航">
+        <a href="#uses"><span lang="zh">用途</span><span lang="en">Uses</span></a>
         <a href="#features"><span lang="zh">功能</span><span lang="en">Features</span></a>
         <a href="#compare"><span lang="zh">比较</span><span lang="en">Compare</span></a>
         <a href="#how"><span lang="zh">原理</span><span lang="en">How it works</span></a>
@@ -99,6 +102,87 @@
         </figure>
       </div>
     </div>
+
+    <section class="block" id="video">
+      <div class="wrap">
+        <h2 lang="zh">半分钟看懂 OpenFarLink</h2>
+        <h2 lang="en">OpenFarLink in half a minute</h2>
+        <p class="lead" lang="en">On-screen text is in Chinese. It shows two devices in different cities joining one LAN: directly when possible, relayed as ciphertext when not.</p>
+        <video class="film" controls playsinline preload="none" poster="intro.jpg" width="1920" height="1080" aria-label="OpenFarLink 宣传视频 / promotional video">
+          <source src="intro.mp4" type="video/mp4">
+          <a href="intro.mp4">intro.mp4</a>
+        </video>
+      </div>
+    </section>
+
+    <section class="block" id="uses">
+      <div class="wrap">
+        <h2 lang="zh">用在哪些地方</h2>
+        <h2 lang="en">What it is for</h2>
+        <p class="lead" lang="zh">设备在哪里都一样访问，地址不会变。每项都附上实际要输入的内容，名字和地址换成你自己的。</p>
+        <p class="lead" lang="en">Wherever a device is, you reach it the same way. Each entry shows what you would actually type; substitute your own names and addresses.</p>
+        <ul class="uses">
+          <li>
+            <h3 lang="zh">在外面打开家里的 NAS</h3><h3 lang="en">Open your home NAS from anywhere</h3>
+            <div>
+              <p lang="zh">出差、住校时，像在家里一样打开共享文件夹，查资料、备份照片，不必先传到网盘。</p>
+              <p lang="en">Browse shared folders and back up photos while travelling, without uploading them to a cloud drive first.</p>
+            </div>
+            <code>\\nas.home.ofl.internal</code>
+          </li>
+          <li>
+            <h3 lang="zh">远程桌面和远程办公</h3><h3 lang="en">Remote desktop</h3>
+            <div>
+              <p lang="zh">从笔记本连回书房或工作室的电脑继续干活，不用在路由器上把远程桌面端口暴露给公网。</p>
+              <p lang="en">Pick up work on the computer in your study or studio, without exposing the remote desktop port to the internet.</p>
+            </div>
+            <code>mstsc /v:pc.home.ofl.internal</code>
+          </li>
+          <li>
+            <h3 lang="zh">异地联机</h3><h3 lang="en">LAN games with distant friends</h3>
+            <div>
+              <p lang="zh">支持局域网联机的游戏，填对方的虚拟 IP 就能加入。靠广播找房间的游戏，开启局域网发现并填上游戏的端口即可。</p>
+              <p lang="en">For games with LAN play, join by the other player's virtual IP. If a game finds rooms by broadcast, turn on LAN discovery and add its port.</p>
+            </div>
+            <code>10.60.56.4</code>
+          </li>
+          <li>
+            <h3 lang="zh">照看父母家的设备</h3><h3 lang="en">Look after your parents' devices</h3>
+            <div>
+              <p lang="zh">在老家放一台常开的树莓派（Linux），经它访问那边的打印机、摄像头和路由器管理页，这些设备不用装任何东西。</p>
+              <p lang="en">Leave a Raspberry Pi (Linux) running at their place and reach the printer, cameras and router page through it, with nothing installed on them.</p>
+            </div>
+            <code>http://192.168.5.1</code>
+          </li>
+          <li>
+            <h3 lang="zh">使用自己搭的服务</h3><h3 lang="en">Use the services you host</h3>
+            <div>
+              <p lang="zh">家里的相册、影音库、智能家居面板，在外面的电脑上直接打开。不需要公网 IP，也不用把服务公开到互联网。</p>
+              <p lang="en">Open your photo library, media server or smart home panel from a computer elsewhere. No public IP needed, and nothing is published to the internet.</p>
+            </div>
+            <code>http://nas.home.ofl.internal:8123</code>
+          </li>
+          <li>
+            <h3 lang="zh">管理分散的机器</h3><h3 lang="en">Manage scattered machines</h3>
+            <div>
+              <p lang="zh">开发机、云主机和树莓派放进同一个网络，用固定的名字登录。数据库和管理后台只对网络内的设备开放。</p>
+              <p lang="en">Put dev boxes, cloud hosts and Raspberry Pis in one network and log in by fixed names. Keep databases and admin pages open to members only.</p>
+            </div>
+            <code>ssh dev.home.ofl.internal</code>
+          </li>
+          <li>
+            <h3 lang="zh">和家人、同事共用一部分</h3><h3 lang="en">Share just one thing</h3>
+            <div>
+              <p lang="zh">邀请对方的设备加入，把网络设为按需开放，只放行需要的那一项，例如只能访问 NAS 的文件共享。</p>
+              <p lang="en">Invite someone's device, set the network to default-deny, and allow only what they need, such as file sharing on the NAS.</p>
+            </div>
+            <code lang="zh">ofl rule add --from @小王 --to nas --proto tcp --port 445</code><code lang="en">ofl rule add --from @alex --to nas --proto tcp --port 445</code>
+          </li>
+        </ul>
+        <p class="note" lang="zh">目前支持 Windows 和 Linux 电脑，还没有手机版。</p>
+        <p class="note" lang="en">Windows and Linux computers are supported today; there is no mobile app yet.</p>
+      </div>
+    </section>
 
     <section class="block" id="features">
       <div class="wrap">

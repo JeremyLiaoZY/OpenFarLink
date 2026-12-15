@@ -358,6 +358,47 @@ section.block:first-of-type {
   font-size: 18px;
 }
 
+/* 宣传视频 */
+.film {
+  margin-top: 28px;
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  background: #05070f;
+  border-radius: 14px;
+}
+
+/* 用途：名称、说明、实际输入的内容 */
+.uses {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.uses li {
+  display: grid;
+  grid-template-columns: minmax(0, 15em) minmax(0, 1fr) minmax(0, 19em);
+  gap: 8px 36px;
+  align-items: baseline;
+  padding-block: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.uses h3,
+.uses p {
+  margin: 0;
+}
+
+.uses p {
+  color: var(--muted);
+}
+
+.uses code {
+  overflow-wrap: anywhere;
+  color: var(--direct);
+}
+
 /* 功能：两栏条目 */
 .features {
   display: grid;
@@ -598,7 +639,8 @@ pre .comment {
   }
 
   .features,
-  .columns {
+  .columns,
+  .uses li {
     grid-template-columns: 1fr;
   }
 

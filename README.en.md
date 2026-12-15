@@ -16,8 +16,11 @@ OpenFarLink is a peer-to-peer virtual LAN for personal devices. Install it on th
 
 There is no account to register and no server you must rent. Every device runs the same program; devices that can be reached from the internet volunteer to help others find each other and, when a direct path is impossible, to forward encrypted traffic. No company sits between you and your network.
 
+[![Watch the video (in Chinese)](site/intro-play.jpg)](https://openfar.link/#video)
+
 ## Contents
 
+- [Use cases](#use-cases)
 - [Features](#features)
 - [How it compares](#how-it-compares)
 - [How it works](#how-it-works)
@@ -27,6 +30,18 @@ There is no account to register and no server you must rent. Every device runs t
 - [Building from source](#building-from-source)
 - [Status and roadmap](#status-and-roadmap)
 - [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
+
+## Use cases
+
+- **Open your home NAS from anywhere.** Browse shared folders and back up photos while travelling, without uploading them to a cloud drive first. `\\nas.home.ofl.internal`
+- **Remote desktop.** Pick up work on the computer in your study or studio, without exposing the remote desktop port to the internet. `mstsc /v:pc.home.ofl.internal`
+- **LAN games with distant friends.** For games with LAN play, join by the other player's virtual IP. If a game finds rooms by broadcast, turn on LAN discovery and add its port. `10.60.56.4`
+- **Look after your parents' devices.** Leave a Raspberry Pi (Linux) running at their place and reach the printer, cameras and router page through it, with nothing installed on them. `http://192.168.5.1`
+- **Use the services you host.** Open your photo library, media server or smart home panel from a computer elsewhere. No public IP needed, and nothing is published to the internet. `http://nas.home.ofl.internal:8123`
+- **Manage scattered machines.** Put dev boxes, cloud hosts and Raspberry Pis in one network and log in by fixed names. Keep databases and admin pages open to members only. `ssh dev.home.ofl.internal`
+- **Share just one thing.** Invite someone's device, set the network to default-deny, and allow only what they need, such as file sharing on the NAS. `ofl rule add --from @alex --to nas --proto tcp --port 445`
+
+Windows and Linux computers are supported today; there is no mobile app yet.
 
 ## Features
 
