@@ -45,6 +45,8 @@ function h(tag, attrs, ...children) {
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
     else if (k === "class") el.className = v;
     else if (k === "value") el.value = v;
+    // 页面的 CSP 不允许 style 属性，只能经脚本设置
+    else if (k === "style") el.style.cssText = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
   for (const c of children.flat()) {
@@ -166,6 +168,45 @@ function copyButton(text, label = T("复制")) {
     },
   }, label);
   return b;
+}
+
+const ICON_COPY = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
+const ICON_DONE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>';
+const COPIED_MS = 1500;
+
+// 刚复制的内容。界面定时重建，靠它让“已复制”的图标不会提前消失
+let copied = { text: null, until: 0 };
+
+// 文字后面的复制图标，复制后短暂显示为对勾
+function copyIcon(text, label) {
+  const b = h("button", {
+    type: "button",
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (e) {
+        alertError(e);
+        return;
+      }
+      copied = { text, until: Date.now() + COPIED_MS };
+      paint();
+    },
+  });
+  const paint = () => {
+    const left = copied.text === text ? copied.until - Date.now() : 0;
+    b.className = "copy" + (left > 0 ? " done" : "");
+    b.innerHTML = left > 0 ? ICON_DONE : ICON_COPY;
+    b.title = left > 0 ? T("已复制") : label;
+    b.setAttribute("aria-label", b.title);
+    if (left > 0) setTimeout(paint, left);
+  };
+  paint();
+  return b;
+}
+
+// 可复制的值，没有值时显示“无”
+function copyable(text, label) {
+  return text ? h("span", { class: "copyable" }, h("span", { class: "mono" }, text), copyIcon(text, label)) : T("无");
 }
 
 // ── 服务与访问规则 ──
@@ -853,14 +894,17 @@ function renderDevices(net) {
 
   const rows = net.members.map((m) => {
     const b = memberBrief(m);
-    return h("button", { class: "item", onclick: () => go({ device: m.id }), title: m.me ? null : (m.path ? routeText(m) : reasonText(m)) },
-      h("span", { class: "name" }, dot(b.kind), h("span", {},
-        memberName(m),
+    // 设备名是按钮，点击范围经样式扩大到整行；复制图标在它上层
+    return h("div", { class: "item open", title: m.me ? null : (m.path ? routeText(m) : reasonText(m)) },
+      h("div", { class: "name" }, dot(b.kind), h("div", {},
+        h("button", { class: "open", type: "button", onclick: () => go({ device: m.id }) }, memberName(m)),
         m.me && h("span", { class: "tag me" }, T("本机")),
         m.admin && h("span", { class: "tag" }, T("管理员")),
         m.owner && h("span", { class: "tag" }, m.owner),
-        m.dns_name && h("span", { class: "small" }, m.dns_name))),
-      h("span", { class: "ip mono" }, m.ipv4 || ""),
+        m.dns_name && h("div", { class: "copyable" },
+          h("span", { class: "small" }, m.dns_name), copyIcon(m.dns_name, T("复制设备名"))))),
+      h("div", { class: "ip copyable" },
+        m.ipv4 && h("span", { class: "mono" }, m.ipv4), m.ipv4 && copyIcon(m.ipv4, T("复制虚拟 IP"))),
       h("span", { class: "conn " + (b.kind === "self" ? "sub" : b.kind) }, b.text));
   });
   parts.push(section(T("设备"), null, h("div", { class: "panel list" },
@@ -950,8 +994,8 @@ function renderDevice(net, m) {
           }, T("移出网络"))))),
     h("div", { class: "panel", style: "margin-top: 12px" }, facts([
       [T("连接"), memberState(m)],
-      [T("虚拟 IP"), h("span", { class: "mono" }, m.ipv4 || T("无"))],
-      [T("设备名"), h("span", { class: "mono" }, m.dns_name || T("无"))],
+      [T("虚拟 IP"), copyable(m.ipv4, T("复制虚拟 IP"))],
+      [T("设备名"), copyable(m.dns_name, T("复制设备名"))],
       [T("归属"), m.owner || T("未设置")],
       [T("指纹"), h("span", { class: "mono" }, m.fingerprint)],
     ])),

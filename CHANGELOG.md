@@ -2,6 +2,11 @@
 
 每个版本的说明分中英文两部分。发布流程取对应版本一节作为 GitHub Release 的说明。
 
+## 未发布
+
+- 设备列表和设备详情中，设备名和虚拟 IP 后面增加复制图标。
+- Copy icons next to device names and virtual IPs, in the device list and on the device page.
+
 ## v0.2.0
 
 **新功能**：

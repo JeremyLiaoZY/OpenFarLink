@@ -6,6 +6,8 @@ const EN = {
   "确定": "OK",
   "复制": "Copy",
   "已复制": "Copied",
+  "复制设备名": "Copy device name",
+  "复制虚拟 IP": "Copy virtual IP",
   "远程桌面": "Remote Desktop",
   "文件共享": "File sharing",
   "网页": "Web",
