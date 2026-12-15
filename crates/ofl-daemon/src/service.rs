@@ -432,6 +432,8 @@ mod macos {
         let Some(user) = installing_user() else { return Ok(None) };
         tool("/usr/sbin/dseditgroup", &["-o", "edit", "-a", &user, "-t", "user", GROUP])
             .with_context(|| format!("无法把 {user} 加入用户组 {GROUP}"))?;
+        // 系统会缓存组成员关系。卸载后重装时，旧缓存仍认为用户不在组内，须清除才能立即连接
+        let _ = tool("/usr/bin/dsmemberutil", &["flushcache"]);
         Ok(Some(user))
     }
 
