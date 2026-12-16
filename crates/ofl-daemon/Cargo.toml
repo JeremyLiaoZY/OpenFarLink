@@ -34,3 +34,7 @@ tracing-subscriber.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 windows-service.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 已经由 tun-rs 引入，用于安全地调用 getgrnam
+nix = { version = "0.32", default-features = false, features = ["user"] }

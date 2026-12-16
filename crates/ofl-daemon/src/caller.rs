@@ -110,7 +110,7 @@ mod windows_impl {
 pub const GROUP: &str = "openfarlink";
 
 /// 从 /etc/group 查找组 ID。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn group_id(name: &str) -> Option<u32> {
     let text = std::fs::read_to_string("/etc/group").ok()?;
     text.lines().find_map(|line| {
@@ -118,6 +118,12 @@ pub fn group_id(name: &str) -> Option<u32> {
         (parts.next()? == name).then_some(())?;
         parts.nth(1)?.parse().ok()
     })
+}
+
+/// macOS 的用户组保存在目录服务中，/etc/group 里没有自建的组。
+#[cfg(target_os = "macos")]
+pub fn group_id(name: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(name).ok().flatten().map(|g| g.gid.as_raw())
 }
 
 /// 图形界面中可以修改的协助设置。Linux 上 openfarlink 组的用户可以直接修改，
