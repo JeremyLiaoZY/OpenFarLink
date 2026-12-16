@@ -135,7 +135,95 @@ fn elevated(args: &[&str], window: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// 在“终端”中以管理员身份运行已安装的 ofl，目前只用于查看恢复短语，需要交互。
+/// 参数已检查只含字母、数字和连字符。修改本机设置在 macOS 上不需要管理员，不经过这里。
+#[cfg(target_os = "macos")]
+fn elevated(args: &[&str], _: bool) -> Result<(), String> {
+    // 使用 ofld install 安装的副本，所在目录只有 root 可写。/usr/local/bin 中只是链接，
+    // 其所在目录可能归普通用户所有，不能用于 sudo
+    const CLI: &str = "/Library/PrivilegedHelperTools/OpenFarLink/ofl";
+    if !std::path::Path::new(CLI).exists() {
+        return Err(tr(
+            "找不到 ofl，请重新打开 OpenFarLink 以安装后台服务",
+            "ofl not found. Reopen OpenFarLink to install the background service",
+        ));
+    }
+    let command = format!("{CLI} {}", args.join(" "));
+    // 经 .command 文件在“终端”中打开，不需要控制“终端”的权限
+    use std::os::unix::fs::PermissionsExt;
+    let file = std::env::temp_dir().join("openfarlink.command");
+    std::fs::write(&file, format!("#!/bin/sh\nsudo {command}\n"))
+        .and_then(|_| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|_| {
+            std::process::Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&file).status()
+        })
+        .map_err(|e| tr("无法打开终端：", "Cannot open Terminal: ") + &e.to_string())?;
+    Ok(())
+}
+
+/// 经 macOS 的管理员授权以 root 运行一条 shell 命令，`prompt` 显示在授权窗口中。
+#[cfg(target_os = "macos")]
+fn admin_shell(command: &str, prompt: &str) -> Result<(), String> {
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "do shell script \"{}\" with prompt \"{}\" with administrator privileges",
+        quote(command),
+        quote(prompt)
+    );
+    let out =
+        std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output().map_err(|e| {
+            tr("无法请求管理员授权：", "Cannot ask for administrator approval: ") + &e.to_string()
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    // 用户取消授权（错误 -128），界面不提示
+    if error.contains("(-128)") {
+        return Err(CANCELLED.into());
+    }
+    Err(tr("操作失败：", "The operation failed: ") + error.trim())
+}
+
+/// 把字符串放进 shell 单引号中。
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 后台服务未安装或版本与界面不同时（.dmg 版首次打开或升级后），经管理员授权运行程序包内的
+/// install.sh 安装。.pkg 版在安装时已完成，不会弹出。
+#[cfg(target_os = "macos")]
+fn ensure_service() {
+    // 本程序位于 OpenFarLink.app/Contents/MacOS/ 下；直接运行未打包的程序时不安装
+    let Some(app) = std::env::current_exe().ok().and_then(|e| e.ancestors().nth(3).map(|a| a.to_path_buf()))
+    else {
+        return;
+    };
+    let script = app.join("Contents/Resources/install.sh");
+    if app.extension().is_none_or(|e| e != "app") || !script.exists() {
+        return;
+    }
+    let current = matches!(
+        ofl_api::call(&ofl_api::default_socket(), &Request::Status),
+        Ok(Response::Status(s)) if s.version == env!("CARGO_PKG_VERSION")
+    );
+    if current {
+        return;
+    }
+    let command =
+        format!("{} {}", shell_quote(&script.to_string_lossy()), shell_quote(&app.to_string_lossy()));
+    // 此时页面尚未告知界面语言，同时显示中英文
+    let prompt =
+        "OpenFarLink 需要安装后台服务才能组网。\nOpenFarLink needs to install its background service.";
+    if let Err(e) = admin_shell(&command, prompt)
+        && e != CANCELLED
+    {
+        eprintln!("{e}");
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn elevated(args: &[&str], _: bool) -> Result<(), String> {
     if args.contains(&"backup") {
         return Err(tr(
@@ -241,6 +329,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![call, qr, set_setting, set_lang, backup_phrase])
         .setup(|app| {
             let tray = tray(app.handle())?;
+            #[cfg(target_os = "macos")]
+            std::thread::spawn(ensure_service);
             // 开机自动启动时只在托盘中运行
             if !std::env::args().any(|a| a == "--minimized") {
                 show(app.handle());
@@ -260,6 +350,15 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to start the GUI");
+        .build(tauri::generate_context!())
+        .expect("failed to start the GUI")
+        .run(|app, event| {
+            // macOS 上点击程序坞中的图标时重新显示窗口
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

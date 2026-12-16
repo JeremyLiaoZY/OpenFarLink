@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "OpenFarLink",
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "resources": {
+      "../target/release/ofld": "ofld",
+      "../target/release/ofl": "ofl",
+      "macos/install.sh": "install.sh",
+      "macos/uninstall.sh": "uninstall.sh"
+    }
+  }
+}

@@ -85,6 +85,43 @@ jobs:
             openfarlink-*.zip
             OpenFarLink-*-setup.exe
 
+  macos:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      # 通用程序，同时支持 Apple 芯片和 Intel 芯片：分别构建后用 lipo 合并
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p ofl-daemon -p ofl-cli
+          done
+          mkdir -p target/release
+          for b in ofld ofl; do
+            lipo -create target/{aarch64,x86_64}-apple-darwin/release/$b -output target/release/$b
+          done
+      - run: cargo install tauri-cli --version "^2" --locked
+      - run: cargo tauri build --target universal-apple-darwin
+        working-directory: gui
+      # 未签名、未公证，首次打开时须在“隐私与安全性”中允许
+      - run: |
+          v=${{ needs.version.outputs.version }}
+          name=openfarlink-$v-macos-universal
+          mkdir "$name"
+          cp target/release/{ofld,ofl} LICENSE-MIT LICENSE-APACHE "$name"/
+          tar czf "$name.tar.gz" "$name"
+          bundle=target/gui/universal-apple-darwin/release/bundle
+          cp "$bundle/dmg/OpenFarLink_${v}_universal.dmg" "OpenFarLink-$v-macos-universal.dmg"
+          (cd gui && macos/pkg.sh "../$bundle/macos/OpenFarLink.app" "../OpenFarLink-$v-macos-universal.pkg")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            openfarlink-*.tar.gz
+            OpenFarLink-*.dmg
+            OpenFarLink-*.pkg
+
   # 打标签时用正式密钥签名；手动触发时只构建试用版，不使用密钥
   android:
     needs: version
@@ -130,7 +167,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [version, linux, windows, android]
+    needs: [version, linux, windows, android, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
