@@ -2,7 +2,16 @@
 
 每个版本的说明分中英文两部分。发布流程取对应版本一节作为 GitHub Release 的说明。
 
-## 未发布
+## v0.3.0
+
+**新平台**：
+
+- **Android**：首个手机版，需要 Android 10 以上、64 位 ARM 处理器。扫码、邀请链接或配对短码加入网络；支持同时加入多个网络、访问其他成员共享的局域网、快捷开关和始终开启的 VPN。锁屏后保持连接。暂不支持用设备名访问，也不能在手机上创建和管理网络。
+- **macOS**：桌面程序、后台服务和命令行，同时支持 Apple 芯片和 Intel 芯片。`.pkg` 一键安装，`.dmg` 拖入“应用程序”后首次打开时安装后台服务。程序没有经过 Apple 签名和公证，首次打开时须在“系统设置 → 隐私与安全性”中点“仍要打开”。暂不支持共享所在的局域网。Intel 版还没有在真机上测试过。感谢 @JeremyLiaoZY 完成 macOS 移植。
+
+**改进**：
+
+- 设备列表和设备详情中，设备名和虚拟 IP 后面增加复制图标。
 
 **安全和稳定性**：
 
@@ -16,6 +25,19 @@
 - 修正网络名、设备名自动加后缀后仍可能重复的问题。
 - 本机局域网使用 10.0.0.0/8 时，创建网络不再卡住。
 
+与 v0.2.0 的设备可以互通。
+
+---
+
+**New platforms**:
+
+- **Android**: the first mobile app, for Android 10 or later on 64-bit ARM. Join a network by QR code, invite link or pairing code; use several networks at once, reach LANs shared by other members, and use the quick settings tile and always-on VPN. It stays connected while the screen is locked. Device names do not work on the phone yet, and networks cannot be created or managed from it.
+- **macOS**: desktop app, background service and command line, for both Apple silicon and Intel. The `.pkg` installs everything in one step; with the `.dmg`, drag the app to Applications and it installs the service when first opened. The app is not signed or notarised by Apple, so the first time you must choose "Open Anyway" in System Settings → Privacy & Security. Sharing the local network is not supported yet, and the Intel version has not been tested on real hardware. Thanks to @JeremyLiaoZY for the macOS port.
+
+**Improved**:
+
+- Copy icons next to device names and virtual IPs, in the device list and on the device page.
+
 **Security and reliability**:
 
 - Floods of handshakes with forged sources no longer keep real devices out, and connections that fail verification no longer leave tasks behind.
@@ -28,10 +50,7 @@
 - Automatically numbered network and device names can no longer collide.
 - Creating a network no longer hangs when the local network uses 10.0.0.0/8.
 
-**其他 / Other**:
-
-- 设备列表和设备详情中，设备名和虚拟 IP 后面增加复制图标。
-- Copy icons next to device names and virtual IPs, in the device list and on the device page.
+Devices on v0.3.0 work with devices on v0.2.0.
 
 ## v0.2.0
 

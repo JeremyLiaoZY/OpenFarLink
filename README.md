@@ -7,7 +7,7 @@
 [English](README.en.md) | 简体中文 | [项目主页](https://openfar.link/)
 
 [![许可证：MIT 或 Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#许可证)
-![平台：Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
+![平台：Windows | macOS | Linux | Android](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-lightgrey)
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-informational)
 
 </div>
@@ -41,7 +41,7 @@ OpenFarLink 是面向个人设备的对等虚拟局域网。家里的 NAS、公�
 - **管理分散的机器**：开发机、云主机和树莓派放进同一个网络，用固定的名字登录。数据库和管理后台只对网络内的设备开放。`ssh dev.home.ofl.internal`
 - **和家人、同事共用一部分**：邀请对方的设备加入，把网络设为按需开放，只放行需要的那一项，例如只能访问 NAS 的文件共享。`ofl rule add --from @小王 --to nas --proto tcp --port 445`
 
-目前支持 Windows 和 Linux 电脑，还没有手机版。
+支持 Windows、macOS 和 Linux 电脑，以及 Android 手机，还没有 iOS 版。手机上暂时只能用虚拟 IP 访问，不能用设备名。
 
 ## 功能
 
@@ -87,7 +87,7 @@ OpenFarLink 是面向个人设备的对等虚拟局域网。家里的 NAS、公�
 
 ### 这些情况下，你应该选别的项目
 
-- **现在就需要 macOS、iOS 或 Android 客户端**：Tailscale、ZeroTier、NetBird 和 EasyTier 都有移动端和桌面端；OpenFarLink 目前只支持 Windows 和 Linux。
+- **现在就需要 iOS 客户端**：Tailscale、ZeroTier、NetBird 和 EasyTier 都有；OpenFarLink 目前没有。
 - **需要成熟、大规模部署的产品**，以及商业支持、单点登录、审计日志或设备合规检查：Tailscale 和 NetBird 正是为此设计的。
 - **需要二层网络**（以太网帧、非 IP 协议、桥接）：ZeroTier 模拟以太网；OpenFarLink 只传 IP 包。
 - **已经有自己的基础设施，希望完全不经过他人的节点**：Headscale 和 Nebula 很合适。OpenFarLink 也能这样用（只用自己的节点），但远没有它们经受过的检验多。
@@ -144,6 +144,19 @@ sudo ./ofld install
 ```
 
 它会注册 systemd 服务并把程序复制到系统目录。`openfarlink` 组的成员无需 root 即可使用 `ofl`。
+
+### macOS
+
+从 [Releases](https://github.com/ksamwang/OpenFarLink/releases) 下载，两种安装包都包含桌面程序、后台服务和命令行，同时支持 Apple 芯片和 Intel 芯片：
+
+- `macos-universal.pkg`：一键安装，完成后自动打开界面。
+- `macos-universal.dmg`：把程序拖进“应用程序”，首次打开时输入密码，安装后台服务。
+
+程序没有经过 Apple 签名和公证，首次打开时系统会拦截，须在“系统设置 → 隐私与安全性”中点“仍要打开”。
+
+### Android
+
+需要 Android 10 以上、64 位 ARM 处理器的手机。从 [Releases](https://github.com/ksamwang/OpenFarLink/releases) 下载 `android-arm64.apk`，按系统提示允许安装。打开后扫描管理员设备上的邀请二维码，或输入配对短码，即可加入网络。手机同一时间只能使用一个 VPN 应用，OpenFarLink 运行时其他 VPN 会断开。
 
 ### 创建网络并添加设备
 
@@ -225,7 +238,9 @@ cargo build --release -p ofl-daemon -p ofl-cli
 | 设备名、访问控制、子网路由、局域网发现、桌面程序 | 已完成 |
 | 公共节点、为陌生人转发、DHT | 已完成；DHT 已在 5 个公共节点的真实网络中验证 |
 | 判断可达性、经介绍的设备转发 | 已完成；后者目前只在模拟中验证 |
-| macOS、Android、iOS | 计划在桌面端稳定后开发 |
+| macOS | 已完成；共享所在的局域网尚未支持 |
+| Android | 已有首个版本；设备名访问和在手机上批准新设备尚未支持 |
+| iOS | 计划开发 |
 
 各种连接场景都在基于 Linux 网络命名空间的模拟器中做端到端测试，涵盖稳定映射和对称 NAT、不过滤、只按 IP 过滤和按 IP 与端口过滤的 NAT、路由器端口映射、丢包、小 MTU、休眠、断电和切换网络。见 [docs/TESTING.md](docs/TESTING.md)。
 
@@ -233,7 +248,8 @@ cargo build --release -p ofl-daemon -p ofl-cli
 
 - [设计文档](docs/DESIGN.md)：架构、打洞、身份与成员管理、转发、安全
 - [测试指南](docs/TESTING.md)：自动测试、NAT 模拟、真实网络测试
-- [桌面程序](gui/README.md)：构建桌面程序和 Windows 安装程序
+- [桌面程序](gui/README.md)：构建桌面程序，以及 Windows 和 macOS 安装包
+- [安卓端](android/README.md)：构建安卓应用，[设计](docs/ANDROID.md)
 
 ## 参与
 

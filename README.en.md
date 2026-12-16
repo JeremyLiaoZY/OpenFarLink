@@ -7,7 +7,7 @@
 English | [简体中文](README.md) | [Website](https://openfar.link/)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
+![Platforms: Windows | macOS | Linux | Android](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-lightgrey)
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-informational)
 
 </div>
@@ -41,7 +41,7 @@ There is no account to register and no server you must rent. Every device runs t
 - **Manage scattered machines.** Put dev boxes, cloud hosts and Raspberry Pis in one network and log in by fixed names. Keep databases and admin pages open to members only. `ssh dev.home.ofl.internal`
 - **Share just one thing.** Invite someone's device, set the network to default-deny, and allow only what they need, such as file sharing on the NAS. `ofl rule add --from @alex --to nas --proto tcp --port 445`
 
-Windows and Linux computers are supported today; there is no mobile app yet.
+It runs on Windows, macOS and Linux computers and on Android phones; there is no iOS version yet. On phones, use virtual IPs for now: device names do not work there yet.
 
 ## Features
 
@@ -81,7 +81,7 @@ Many good tools already connect devices. They mostly ask you to pick one of two 
 
 ### When you should choose something else
 
-- **You need macOS, iOS or Android clients today.** Tailscale, ZeroTier, NetBird and EasyTier all have mobile and desktop clients; OpenFarLink currently runs on Windows and Linux only.
+- **You need an iOS client today.** Tailscale, ZeroTier, NetBird and EasyTier all have one; OpenFarLink does not yet.
 - **You need a mature, widely deployed product** with commercial support, SSO, audit logs or device posture checks. Tailscale and NetBird are built for this.
 - **You need layer 2** (Ethernet frames, non-IP protocols, bridging). ZeroTier emulates Ethernet; OpenFarLink only carries IP.
 - **You already run infrastructure and want everything on it**, with no involvement of anyone else's nodes. Headscale and Nebula fit well; OpenFarLink can do this too (use only your own nodes), but it is far less proven.
@@ -138,6 +138,19 @@ sudo ./ofld install
 ```
 
 This registers a systemd service and copies the programs into place. Members of the `openfarlink` group can use `ofl` without root.
+
+### macOS
+
+Download one of these from [Releases](https://github.com/ksamwang/OpenFarLink/releases). Both contain the desktop app, the background service and the command line, for Apple silicon and Intel:
+
+- `macos-universal.pkg` installs everything in one step and then opens the app.
+- `macos-universal.dmg`: drag the app to Applications. It asks for your password when first opened, to install the background service.
+
+The app is not signed or notarised by Apple, so macOS blocks it the first time. Choose "Open Anyway" in System Settings → Privacy & Security.
+
+### Android
+
+Requires Android 10 or later on a 64-bit ARM phone. Download `android-arm64.apk` from [Releases](https://github.com/ksamwang/OpenFarLink/releases) and allow the installation when prompted. Open the app, then scan the invite QR code shown on an admin device or enter a pairing code to join. A phone can only use one VPN app at a time, so other VPNs disconnect while OpenFarLink is running.
 
 ### Create a network and add devices
 
@@ -219,7 +232,9 @@ The workspace is split into small crates:
 | Names, access control, subnet routing, LAN discovery, desktop app | Done |
 | Public nodes, relaying for strangers, DHT | Done; DHT verified on the real network with five public nodes |
 | Classifying reachability, relaying by introduced devices | Done; the latter verified only in simulation so far |
-| macOS, Android, iOS | Planned after the desktop versions stabilise |
+| macOS | Done; sharing the local network is not supported yet |
+| Android | First version available; device names and approving new devices on the phone are not supported yet |
+| iOS | Planned |
 
 Connection scenarios are tested end to end in a network simulator built on Linux network namespaces, covering stable and symmetric port mapping, unfiltered, address-restricted and port-restricted NATs, router port mapping, packet loss, small MTUs, sleep, power loss and switching networks. See [docs/TESTING.md](docs/TESTING.md).
 
@@ -227,7 +242,8 @@ Connection scenarios are tested end to end in a network simulator built on Linux
 
 - [Design document](docs/DESIGN.md): architecture, hole punching, identity and membership, relaying, security (Chinese)
 - [Testing guide](docs/TESTING.md): automated tests, NAT simulation, real-network tests (Chinese)
-- [Desktop app](gui/README.md): building the app and the Windows installer (Chinese)
+- [Desktop app](gui/README.md): building the app and the Windows and macOS installers (Chinese)
+- [Android app](android/README.md): building the app (Chinese)
 
 ## Contributing
 

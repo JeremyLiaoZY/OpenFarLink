@@ -122,7 +122,7 @@ jobs:
             OpenFarLink-*.dmg
             OpenFarLink-*.pkg
 
-  # 打标签时用正式密钥签名；手动触发时只构建试用版，不使用密钥
+  # 打标签时用正式密钥签名；手动触发时只检查密钥，构建试用版
   android:
     needs: version
     runs-on: ubuntu-latest
@@ -133,6 +133,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      # 密钥、密码或别名不对时尽早报错
+      - run: |
+          if [ -z "$KEYSTORE" ]; then
+            [ "$GITHUB_REF_TYPE" != tag ] || { echo "::error::没有设置 ANDROID_KEYSTORE，见 android/README.md"; exit 1; }
+            echo "::warning::没有设置 ANDROID_KEYSTORE，跳过检查"; exit 0
+          fi
+          base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/check.jks"
+          keytool -list -keystore "$RUNNER_TEMP/check.jks" -alias openfarlink -storepass:env OFL_KEYSTORE_PASSWORD
+          rm "$RUNNER_TEMP/check.jks"
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          OFL_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       - run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null
@@ -148,7 +160,6 @@ jobs:
       - if: github.ref_type == 'tag'
         working-directory: android
         run: |
-          [ -n "$KEYSTORE" ] || { echo "::error::没有设置 ANDROID_KEYSTORE，见 android/README.md"; exit 1; }
           export OFL_KEYSTORE="$RUNNER_TEMP/release.jks"
           base64 -d <<< "$KEYSTORE" > "$OFL_KEYSTORE"
           ./gradlew assembleRelease
@@ -187,9 +198,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # 安装包全部构建成功后才更新镜像
   docker:
     if: github.ref_type == 'tag'
-    needs: version
+    needs: [version, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read

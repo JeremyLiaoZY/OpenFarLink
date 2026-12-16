@@ -42,7 +42,7 @@ OpenFarLink 把分布在各地的设备连成一个虚拟局域网，设备之�
 | 组网方式 | 邀请链接或二维码，默认需管理员批准；设备在手边时可输入配对短码 |
 | 管理员密钥 | 只存放在用户设备上 |
 | 许可证 | MIT 与 Apache-2.0 双许可 |
-| 语言与平台 | Rust，首批支持 Windows 和 Linux，移动端先做 Android，见[安卓端设计](ANDROID.md) |
+| 语言与平台 | Rust，支持 Windows、macOS、Linux 和 Android，后者见[安卓端设计](ANDROID.md) |
 | 桌面图形界面 | Tauri，不持有网卡和密钥，经本地接口与后台服务通信 |
 
 协助能力的默认值：
@@ -1089,8 +1089,9 @@ OpenFarLink/
 
 ### M5 扩展
 
-- [ ] Android（[设计](ANDROID.md)）
-- [ ] iOS、macOS
+- [x] Android 第一版（[设计](ANDROID.md)）
+- [x] macOS
+- [ ] iOS
 - [x] 配对短码（5.4）
 
 ## 14. 主要风险

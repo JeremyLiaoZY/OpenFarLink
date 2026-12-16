@@ -31,7 +31,7 @@ keytool -genkeypair -keystore openfarlink-release.jks -alias openfarlink -keyalg
 ```
 
 - 本地签名：设置环境变量 `OFL_KEYSTORE`（密钥文件的完整路径）和 `OFL_KEYSTORE_PASSWORD`，再运行 `assembleRelease`。
-- 自动发布：在 GitHub 仓库的 Actions secrets 中设置 `ANDROID_KEYSTORE`（密钥文件的 base64）和 `ANDROID_KEYSTORE_PASSWORD`。推送版本标签时使用；没有设置时发布会失败。
+- 自动发布：在 GitHub 仓库的 Actions secrets 中设置 `ANDROID_KEYSTORE`（密钥文件的 base64）和 `ANDROID_KEYSTORE_PASSWORD`。推送版本标签时使用；没有设置时发布会失败。手动触发发布流程可以检查密钥和密码是否匹配。
 
 ## 日志
 
