@@ -363,6 +363,10 @@ mod macos {
 
     const LABEL: &str = "org.openfarlink.ofld";
     const PLIST: &str = "/Library/LaunchDaemons/org.openfarlink.ofld.plist";
+    /// 程序的实际位置。服务以 root 运行，程序及其所在目录都须只有 root 可写：装有 Homebrew 的
+    /// Intel Mac 上 /usr/local/bin 通常归普通用户所有，即使文件属于 root，用户也能删除并替换它。
+    const HELPER: &str = "/Library/PrivilegedHelperTools/OpenFarLink";
+    /// 只放指向 [`HELPER`] 的符号链接，便于在终端中直接使用 ofl。
     const BIN: &str = "/usr/local/bin";
 
     /// 由 launchd 启动。launchd 不保存输出，日志写入状态目录；启动前出错时的信息见 ofld.err.log。
@@ -388,7 +392,7 @@ mod macos {
 
     /// 异常退出时由 launchd 重新启动，正常停止时不重启，与 Linux 的 Restart=on-failure 一致。
     fn plist(public_only: bool, port: Option<u16>) -> String {
-        let mut args = vec![format!("{BIN}/ofld"), "service".into()];
+        let mut args = vec![format!("{HELPER}/ofld"), "service".into()];
         if public_only {
             args.push("--public-only".into());
         }
@@ -452,14 +456,40 @@ mod macos {
             .with_context(|| format!("无法设置 {} 的权限，请使用 sudo 运行", to.display()))
     }
 
+    /// 在 /usr/local/bin 中建立指向 [`HELPER`] 的链接。之前版本放在这里的程序文件一并替换。
+    /// 新装的系统中可能没有 /usr/local/bin。
+    fn link(name: &str) -> anyhow::Result<()> {
+        let link = Path::new(BIN).join(name);
+        std::fs::create_dir_all(BIN)
+            .and_then(|_| match std::fs::remove_file(&link) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|_| std::os::unix::fs::symlink(Path::new(HELPER).join(name), &link))
+            .with_context(|| format!("无法创建 {}", link.display()))
+    }
+
+    /// 删除指向 [`HELPER`] 的链接，不动别的程序放在这里的同名文件。
+    fn unlink(name: &str) {
+        let link = Path::new(BIN).join(name);
+        if std::fs::read_link(&link).is_ok_and(|target| target.starts_with(HELPER)) {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+
     pub fn install(public_only: bool, port: Option<u16>) -> anyhow::Result<()> {
-        // 服务以 root 运行，程序须放在普通用户无法改写的位置。新装的系统中可能没有 /usr/local/bin
-        std::fs::create_dir_all(BIN).with_context(|| format!("无法创建 {BIN}，请使用 sudo 运行"))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(HELPER)
+            .and_then(|_| std::os::unix::fs::chown(HELPER, Some(0), Some(0)))
+            .and_then(|_| std::fs::set_permissions(HELPER, std::fs::Permissions::from_mode(0o755)))
+            .with_context(|| format!("无法创建 {HELPER}，请使用 sudo 运行"))?;
         let current = std::env::current_exe()?;
-        copy_program(&current, &Path::new(BIN).join("ofld"))?;
+        copy_program(&current, &Path::new(HELPER).join("ofld"))?;
+        link("ofld")?;
         let cli = current.with_file_name("ofl");
         if cli.exists() {
-            copy_program(&cli, &Path::new(BIN).join("ofl"))?;
+            copy_program(&cli, &Path::new(HELPER).join("ofl"))?;
+            link("ofl")?;
         }
         let dir = platform::state_dir();
         std::fs::create_dir_all(&dir)?;
@@ -478,7 +508,7 @@ mod macos {
             std::thread::sleep(Duration::from_millis(500));
         }
         result.context("启动服务失败")?;
-        println!("服务 {LABEL} 已安装并启动，程序位于 {BIN}");
+        println!("服务 {LABEL} 已安装并启动，程序位于 {HELPER}，{BIN} 中为指向它的链接");
         println!("日志：{}", dir.join("ofld.log").display());
         if let Some(user) = user {
             println!("已把 {user} 加入用户组 {GROUP}，无需 sudo 即可使用 ofl 和桌面程序");
@@ -494,6 +524,10 @@ mod macos {
         std::fs::remove_file(PLIST).context("无法删除服务文件，请使用 sudo 运行")?;
         let _ = tool("/usr/sbin/dseditgroup", &["-o", "delete", GROUP]);
         crate::runtime()?.block_on(platform::dns_remove(None));
+        unlink("ofld");
+        unlink("ofl");
+        // 正在运行的本程序可能就在其中，删除不影响它继续执行
+        let _ = std::fs::remove_dir_all(HELPER);
         println!("服务已删除。密钥和网络数据保留在 {}", platform::state_dir().display());
         Ok(())
     }
@@ -503,7 +537,7 @@ mod macos {
         #[test]
         fn plist_file() {
             let text = super::plist(true, Some(7000));
-            let args = "<string>/usr/local/bin/ofld</string>\n\t\t<string>service</string>\n\
+            let args = "<string>/Library/PrivilegedHelperTools/OpenFarLink/ofld</string>\n\t\t<string>service</string>\n\
                         \t\t<string>--public-only</string>\n\t\t<string>--port</string>\n\t\t<string>7000</string>\n";
             assert!(text.contains(args), "{text}");
             assert!(text.starts_with("<?xml") && text.ends_with("</plist>\n"));
