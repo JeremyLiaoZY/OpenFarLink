@@ -922,17 +922,24 @@ def reach_classes(bins):
     helping = {n: {"assist_strangers": True, "assist_notified": True} for n in devices}
     with Lab(bins, public=public, settings=helping, args={"p0": ["--publish-after", "0"]}, **devices) as lab:
         seed = lab.node("p0", password="")
-        for n in devices:
-            lab.ofl(n, "set", "seeds", seed)
-        lab.until("连上节点", 30, lambda: all(
-            any(x["connected"] for x in lab.status(n)["nodes"]) for n in devices))
+
+        def connect(names):
+            for n in names:
+                lab.ofl(n, "set", "seeds", seed)
+            lab.until("连上节点", 30, lambda: all(
+                any(x["connected"] for x in lab.status(n)["nodes"]) for n in names))
 
         def classes():
             return {n: lab.status(n)["assist"]["class"] for n in expect}
-        # 先连上的设备检查时还没有第三方可用，改动设置促使类别不符的设备重新检查
+        # a 须有从未联系过它的第三方才能确认，因此等第三方都在后再连上，确认后才轮到其他设备
+        connect("efg")
+        connect("a")
+        lab.until("a 确认可达", 60, lambda: classes()["a"] == expect["a"])
+        connect("bcd")
+        # 先等首次检查的结果。仍不符时改动设置，促使该设备重新检查
         for round in range(3):
             for n, c in classes().items():
-                if c != expect[n]:
+                if round and c != expect[n]:
                     lab.ofl(n, "set", "relay-members", "on" if round % 2 else "off")
             try:
                 lab.until("判断出类别", 40, lambda: classes() == expect)

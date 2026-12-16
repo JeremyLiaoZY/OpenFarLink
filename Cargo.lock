@@ -1937,13 +1937,12 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "fastrand",
- "if-addrs",
  "jni",
  "ofl-api",
  "ofl-identity",
  "ofl-net",
  "ofl-node",
- "ofl-transport",
+ "ofl-service",
  "serde",
  "serde_json",
  "tokio",
@@ -1991,15 +1990,12 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
- "fastrand",
- "if-addrs",
  "nix 0.32.0",
  "ofl-api",
  "ofl-identity",
  "ofl-net",
  "ofl-node",
- "ofl-transport",
- "serde",
+ "ofl-service",
  "serde_json",
  "tokio",
  "tracing",
@@ -2092,6 +2088,24 @@ dependencies = [
  "prost",
  "ring",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ofl-service"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "fastrand",
+ "if-addrs",
+ "ofl-api",
+ "ofl-identity",
+ "ofl-net",
+ "ofl-node",
+ "ofl-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -3,7 +3,6 @@
 mod api;
 mod caller;
 mod dns;
-mod forwards;
 mod log;
 mod nics;
 mod platform;
@@ -18,7 +17,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
-use ofl_node::{Config, Node, Settings, Store};
+use ofl_node::{Config, Settings, Store};
+use ofl_service::{Forwards, Service};
 
 #[derive(Parser)]
 #[command(name = "ofld", version, about = "OpenFarLink 后台服务")]
@@ -122,14 +122,13 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
     let region = load_region(&dir)?;
     let (node, incoming) = start_node(&args, store.clone(), region).await?;
     let node = Arc::new(node);
-    let forwards = forwards::Forwards::start(node.clone(), Some(store));
     tracing::info!("设备 ID {}，状态目录 {}", node.id(), dir.display());
     let nics =
         Arc::new(nics::Nics::new(node.clone(), !args.no_interface && !args.public_only, !args.no_dns_config));
-    let server = api::Server {
+    let service = Service {
         node: node.clone(),
-        nics: nics.clone(),
-        forwards: forwards.clone(),
+        host: nics.clone(),
+        forwards: Forwards::start(node.clone(), Some(store)),
         public_only: args.public_only,
     };
     let watching = async {
@@ -142,7 +141,7 @@ async fn run(args: RunArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()
         }
     };
     let result = tokio::select! {
-        r = listener.serve(Arc::new(server)) => r,
+        r = listener.serve(Arc::new(service)) => r,
         _ = nics.clone().maintain() => Ok(()),
         _ = nics.clone().deliver(incoming) => bail!("节点意外停止"),
         _ = watching => Ok(()),
@@ -179,7 +178,7 @@ async fn start_node(
     args: &RunArgs,
     store: Store,
     region: Option<Arc<ofl_node::Region>>,
-) -> anyhow::Result<(Node, tokio::sync::mpsc::Receiver<ofl_node::Incoming>)> {
+) -> anyhow::Result<(ofl_node::Node, tokio::sync::mpsc::Receiver<ofl_node::Incoming>)> {
     let mut settings: Settings = store.read("settings.json")?;
     if settings.device_name.is_empty() {
         settings.device_name = platform::host_name();
@@ -193,42 +192,18 @@ async fn start_node(
     let fixed = fixed.or((args.public_only && settings.port == 0).then_some(PUBLIC_PORT));
     settings.port = fixed.unwrap_or(settings.port);
     let (device, key) = (store.key("device.key")?, store.key("node.key")?);
-    let mut result = None;
-    for attempt in 0..10 {
-        let port = match settings.port {
-            0 => fastrand::u16(20_000..60_000),
-            p => p,
-        };
-        let config = Config {
-            listen: SocketAddr::new(args.bind.into(), port),
-            ipv6: !args.no_ipv6,
-            store: Some(store.clone()),
-            settings: settings.clone(),
-            allow_private: args.allow_private,
-            publish_after: std::time::Duration::from_secs(args.publish_after),
-            builtin_seeds: !args.no_builtin_seeds,
-            relay_region: region.clone(),
-            ..Config::new(device.clone(), key.clone())
-        };
-        match Node::start(config).await {
-            Ok(started) => {
-                result = Some(started);
-                break;
-            }
-            Err(e) if fixed.is_some() => {
-                return Err(e).with_context(|| format!("无法使用 UDP 端口 {port}，可能已被占用"));
-            }
-            Err(e) if attempt == 9 => return Err(e).context("启动节点失败"),
-            Err(e) => {
-                tracing::warn!("无法使用 UDP 端口 {port}，改用其他端口：{e:#}");
-                settings.port = 0;
-            }
-        }
-    }
-    let (node, incoming) = result.context("启动节点失败")?;
-    let port = node.port();
-    node.update_settings(|s| s.port = port)?;
-    Ok((node, incoming))
+    let config = Config {
+        listen: SocketAddr::new(args.bind.into(), 0),
+        ipv6: !args.no_ipv6,
+        store: Some(store),
+        settings,
+        allow_private: args.allow_private,
+        publish_after: std::time::Duration::from_secs(args.publish_after),
+        builtin_seeds: !args.no_builtin_seeds,
+        relay_region: region,
+        ..Config::new(device, key)
+    };
+    ofl_service::start(config, fixed.is_some()).await
 }
 
 fn reset_identity(state_dir: Option<PathBuf>, yes: bool) -> anyhow::Result<()> {

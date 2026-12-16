@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ofl_identity::{PublicKey, Standing, Subnet};
 use ofl_node::Node;
+use ofl_service::is_private;
 use serde::Serialize;
 
 /// 一个网络中与虚拟网卡有关的内容。
@@ -64,15 +65,6 @@ pub struct Plan {
     homes: Vec<PublicKey>,
 }
 
-/// 是否为私有地址或运营商级 NAT 地址。管理员可以批准任意网段，但手机的公网流量不应因此改道。
-fn is_private(s: &Subnet) -> bool {
-    let ranges = [([10, 0], 8), ([172, 16], 12), ([192, 168], 16), ([100, 64], 10)];
-    ranges.iter().any(|&([a, b], prefix)| {
-        let range = Subnet { ip: Ipv4Addr::new(a, b, 0, 0).into(), prefix };
-        prefix <= s.prefix && range.contains(s.ip.into())
-    })
-}
-
 impl Plan {
     pub fn of(node: &Node) -> Self {
         let me = node.id();
@@ -92,7 +84,9 @@ impl Plan {
         });
         let nets: Vec<_> = nets.into_iter().flatten().collect();
         let own: Vec<IpAddr> = nets.iter().filter_map(|n| n.ipv4).map(IpAddr::V4).collect();
-        Self::build(nets, &local_subnets(&own))
+        // 手机当前所在的局域网，不含自己的虚拟网卡
+        let local = ofl_service::local_subnets(|i| i.is_link_local() || own.contains(&i.ip()));
+        Self::build(nets, &local)
     }
 
     fn build(mut nets: Vec<Net>, local: &[Subnet]) -> Self {
@@ -168,20 +162,6 @@ impl Plan {
 
 fn prefix64(ip: Ipv6Addr) -> Ipv6Addr {
     (u128::from(ip) & !u128::from(u64::MAX)).into()
-}
-
-/// 手机当前所在的局域网，不含自己的虚拟网卡。
-fn local_subnets(own: &[IpAddr]) -> Vec<Subnet> {
-    let list = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
-    list.filter(|i| !i.is_loopback() && !i.is_link_local() && !own.contains(&i.ip()))
-        .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(a) => {
-                let mask = u32::from(a.netmask);
-                Some(Subnet { ip: u32::from(a.ip) & mask, prefix: mask.count_ones() })
-            }
-            if_addrs::IfAddr::V6(_) => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]

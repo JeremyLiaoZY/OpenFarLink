@@ -7,12 +7,13 @@ use std::{
     time::Duration,
 };
 
-use ofl_identity::{PublicKey, Standing};
+use ofl_identity::{PublicKey, Standing, Subnet};
 use ofl_net::VirtualNic;
 use ofl_node::{Incoming, Node};
+use ofl_service::{Host, Names};
 use tokio::{sync::mpsc, task::AbortHandle};
 
-use crate::{dns::Names, platform, routes::Routes};
+use crate::{platform, routes::Routes};
 
 /// 创建失败后的重试间隔。
 const RETRY: Duration = Duration::from_secs(30);
@@ -73,33 +74,6 @@ impl Nics {
     /// 本机是否可能设置过转发规则，停止时需要撤销。
     pub fn has_router(&self) -> bool {
         self.router.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn names(&self) -> Names {
-        self.names.read().unwrap().clone()
-    }
-
-    /// 本程序持有的全部虚拟网卡名。
-    pub fn interfaces(&self) -> Vec<String> {
-        self.active.lock().unwrap().values().map(|a| a.name.clone()).collect()
-    }
-
-    pub fn name(&self, network: &PublicKey) -> Option<String> {
-        self.active.lock().unwrap().get(network).map(|a| a.name.clone())
-    }
-
-    pub fn errors(&self) -> Vec<String> {
-        let mut out: Vec<_> = self.errors.lock().unwrap().values().cloned().collect();
-        if !self.dns_failed.lock().unwrap().is_empty() {
-            let hint = match () {
-                _ if cfg!(windows) => "请检查 DNS Client 服务",
-                _ if cfg!(target_os = "macos") => "无法写入 /etc/resolver",
-                _ => "需要 systemd-resolved",
-            };
-            out.push(format!("未能配置设备名解析，只能用 IP 地址访问（{hint}）"));
-        }
-        out.extend(self.route_notices.lock().unwrap().iter().cloned());
-        out
     }
 
     fn desired(&self) -> BTreeMap<PublicKey, Addresses> {
@@ -258,6 +232,35 @@ impl Nics {
                 let _ = nic.send(&p.packet).await;
             }
         }
+    }
+}
+
+impl Host for Nics {
+    fn notices(&self) -> Vec<String> {
+        let mut out: Vec<_> = self.errors.lock().unwrap().values().cloned().collect();
+        if !self.dns_failed.lock().unwrap().is_empty() {
+            let hint = match () {
+                _ if cfg!(windows) => "请检查 DNS Client 服务",
+                _ if cfg!(target_os = "macos") => "无法写入 /etc/resolver",
+                _ => "需要 systemd-resolved",
+            };
+            out.push(format!("未能配置设备名解析，只能用 IP 地址访问（{hint}）"));
+        }
+        out.extend(self.route_notices.lock().unwrap().iter().cloned());
+        out
+    }
+
+    fn names(&self) -> Names {
+        self.names.read().unwrap().clone()
+    }
+
+    fn interface(&self, network: &PublicKey) -> Option<String> {
+        self.active.lock().unwrap().get(network).map(|a| a.name.clone())
+    }
+
+    fn local_subnets(&self) -> Vec<Subnet> {
+        let own: Vec<_> = self.active.lock().unwrap().values().map(|a| a.name.clone()).collect();
+        crate::routes::local_subnets(&own)
     }
 }
 

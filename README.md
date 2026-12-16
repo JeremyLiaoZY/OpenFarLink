@@ -214,6 +214,7 @@ cargo build --release -p ofl-daemon -p ofl-cli
 | `ofl-discovery`、`ofl-dht` | 公共节点名单和 DHT |
 | `ofl-net` | 虚拟网卡和本地 DNS |
 | `ofl-node` | 把以上各部分组合成一台设备 |
+| `ofl-service` | 处理请求、汇总状态，桌面端和安卓端共用 |
 | `ofl-daemon`、`ofl-cli`、`ofl-api` | 后台服务、命令行，以及两者之间的本地接口 |
 
 ## 现状与路线图

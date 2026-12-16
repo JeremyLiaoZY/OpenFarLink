@@ -63,8 +63,9 @@ fun parseStatus(o: JSONObject) = Status(
             name = n.getString("name"),
             range = n.getString("range"),
             standing = n.getString("standing"),
-            // 已连接的在前
-            members = n.getJSONArray("members").objects().map(::parseDevice)
+            // 不显示证书过期或暂停的设备，它们没有名称和地址。已连接的在前
+            members = n.getJSONArray("members").objects()
+                .filter { it.getString("standing") in ACTIVE }.map(::parseDevice)
                 .sortedWith(compareBy({ it.route == null }, { it.name.lowercase() }, { it.id })),
         )
     },
@@ -75,13 +76,16 @@ fun parseStatus(o: JSONObject) = Status(
     notices = o.getJSONArray("notices").strings(),
 )
 
+private val ACTIVE = setOf("member", "provisional")
+
 private fun parseDevice(m: JSONObject) = Device(
     id = m.getString("id"),
     name = m.getString("name"),
     fingerprint = m.getString("fingerprint"),
     ipv4 = m.text("ipv4"),
     ipv6 = m.getString("ipv6"),
-    subnets = m.getJSONArray("subnets").strings(),
+    // 与其他网段重叠而未生效的不能访问
+    subnets = m.getJSONArray("subnets").strings() - m.getJSONArray("inactive_subnets").strings().toSet(),
     me = m.getBoolean("me"),
     admin = m.getBoolean("admin"),
     route = m.optJSONObject("route")?.let { Route(it.getString("kind"), it.getString("detail")) },

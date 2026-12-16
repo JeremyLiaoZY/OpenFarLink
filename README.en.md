@@ -208,6 +208,7 @@ The workspace is split into small crates:
 | `ofl-discovery`, `ofl-dht` | Public node directory and the DHT |
 | `ofl-net` | Virtual network interface and local DNS |
 | `ofl-node` | Ties everything together for one device |
+| `ofl-service` | Request handling and status reporting, shared by desktop and Android |
 | `ofl-daemon`, `ofl-cli`, `ofl-api` | Background service, command line and the local API between them |
 
 ## Status and roadmap

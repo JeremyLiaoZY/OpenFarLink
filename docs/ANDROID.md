@@ -50,13 +50,11 @@
 
 | 位置 | 内容 |
 |---|---|
-| `crates/ofl-service` | 新增。从 `ofl-daemon` 中移出与系统无关的部分：处理 `ofl-api` 请求、汇总状态、计算各网络的地址和设备名 |
+| `crates/ofl-service` | 从 `ofl-daemon` 中移出的与系统无关的部分：启动节点、处理 `ofl-api` 请求、端口转发、汇总状态、计算设备名 |
 | `crates/ofl-android` | 新增。JNI 接口和虚拟网卡收发，编译为 `libofl_android.so` |
 | `android/` | 新增。Gradle 工程 |
 
-`ofl-service` 中涉及系统的部分（虚拟网卡、端口转发、能否共享局域网）以 trait 表示，由 `ofld` 和 `ofl-android` 分别实现。抽出时不改变桌面端的行为，以现有测试和网络模拟确认。
-
-这一步会大幅移动 `api.rs`、`nics.rs` 和 `dns.rs`，等 macOS 的两个 PR（[ksamwang/OpenFarLink#4](https://github.com/ksamwang/OpenFarLink/pull/4)、[ksamwang/OpenFarLink#5](https://github.com/ksamwang/OpenFarLink/pull/5)）合并后再做，避免互相冲突。验证阶段直接调用 `ofl-node`，不依赖它。
+状态中与系统有关的内容（虚拟网卡名、设备名、提示、所在的局域网）以 `Host` trait 表示，由 `ofld` 和 `ofl-android` 分别实现。手机端用不到的请求在 `ofl-android` 中拒绝，其余由 `ofl-service` 处理。
 
 ### 2.2 JNI 接口
 
@@ -284,8 +282,8 @@
 
 ### 10.2 公共库
 
-- [ ] macOS 的 PR 合并后，抽出 `ofl-service`，桌面端行为不变
-- [ ] `ofl-android` 改用它处理请求
+- [x] macOS 的 PR 合并后，抽出 `ofl-service`，桌面端行为不变
+- [x] `ofl-android` 改用它处理请求
 
 ### 10.3 第一版
 

@@ -1,13 +1,11 @@
 //! 子网路由（设计文档 8.5）：为其他成员发布的网段添加经虚拟网卡的路由；本机发布网段时，
 //! 开启转发并做源地址转换，无需改动家中路由器。
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::Ipv4Addr,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ofl_identity::{PublicKey, Standing, Subnet};
 use ofl_node::Node;
+use ofl_service::is_private;
 
 use crate::platform;
 
@@ -70,33 +68,13 @@ impl System for Platform {
     }
 }
 
-/// 是否为私有地址或运营商级 NAT 地址。管理员可以批准任意网段，但成员的公网流量不应因此改道。
-fn is_private(s: &Subnet) -> bool {
-    let ranges = [([10, 0], 8), ([172, 16], 12), ([192, 168], 16), ([100, 64], 10)];
-    ranges.iter().any(|&([a, b], prefix)| {
-        let range = Subnet { ip: Ipv4Addr::new(a, b, 0, 0).into(), prefix };
-        prefix <= s.prefix && range.contains(s.ip.into())
-    })
-}
-
 /// 本机所在的 IPv4 网段，排除本程序的虚拟网卡。
 ///
 /// `own` 为本程序持有的虚拟网卡名。只排除这些，不按名字前缀判断：macOS 上其他 VPN 和
 /// iCloud 专用代理也使用 utun，用户可能正需要经它们访问某些网段。
 pub fn local_subnets<'a>(own: impl IntoIterator<Item = &'a String>) -> Vec<Subnet> {
     let own: BTreeSet<_> = own.into_iter().collect();
-    let list = if_addrs::get_if_addrs().unwrap_or_default();
-    list.iter()
-        .filter(|i| !own.contains(&i.name) && !i.is_loopback())
-        .filter_map(|i| match &i.addr {
-            if_addrs::IfAddr::V4(a) => {
-                let prefix = u32::from(a.netmask).count_ones();
-                let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-                Some(Subnet { ip: u32::from(a.ip) & mask, prefix })
-            }
-            _ => None,
-        })
-        .collect()
+    ofl_service::local_subnets(|i| own.contains(&i.name))
 }
 
 impl Routes {
@@ -268,15 +246,5 @@ mod tests {
         r.forget("ofl-home");
         r.sync(wanted(), &system).await;
         assert_eq!(system.calls.take(), ["+192.168.5.0/24"]);
-    }
-
-    #[test]
-    fn only_private_subnets() {
-        for s in ["10.0.0.0/8", "172.16.5.0/24", "192.168.1.1/32", "100.64.0.0/10"] {
-            assert!(is_private(&subnet(s)), "{s}");
-        }
-        for s in ["8.8.8.8/32", "172.32.0.0/16", "172.0.0.0/8", "0.0.0.0/1", "100.0.0.0/8"] {
-            assert!(!is_private(&subnet(s)), "{s}");
-        }
     }
 }

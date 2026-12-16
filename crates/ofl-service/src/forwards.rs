@@ -15,7 +15,7 @@ use tokio::{net::TcpListener, task::AbortHandle};
 
 const FILE: &str = "forwards.json";
 /// 每台设备最多的转发数。
-pub const MAX_FORWARDS: usize = 64;
+const MAX_FORWARDS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forward {

@@ -156,6 +156,17 @@ class AppTest {
         )
     }
 
+    /** 证书过期的设备没有地址，未生效的网段不能访问，都不显示。 */
+    @Test
+    fun hidesUnusable() {
+        val active = "\"inactive_subnets\":[],\"standing\":\"member\""
+        val text = STATUS.replaceFirst(active, active.replace("member", "expired"))
+            .replace("\"inactive_subnets\":[]", "\"inactive_subnets\":[\"192.168.50.0/24\"]")
+        val members = parseStatus(org.json.JSONObject(text)).networks.single().members
+        assertEquals(3, members.size)
+        assertEquals(emptyList<String>(), members.flatMap { it.subnets })
+    }
+
     /** 界面中的文字都应有英文。 */
     @Test
     fun translated() {
@@ -218,7 +229,8 @@ private fun device(
     reason: String = "null",
     subnets: String = "",
 ) = """{"id":"d$id","name":"$name","fingerprint":"ABCD-EFGH-IJKL-000$id","ipv4":"10.60.56.$id",
-    "ipv6":"fd5e:9c1a:77b2:4d10:a1b2:c3d4:e5f6:$id","subnets":[$subnets],"me":${id == 9},"admin":${id == 1},
+    "ipv6":"fd5e:9c1a:77b2:4d10:a1b2:c3d4:e5f6:$id","subnets":[$subnets],
+    "inactive_subnets":[],"standing":"member","me":${id == 9},"admin":${id == 1},
     "route":$route,"rtt_ms":$rtt,"reason":null,"reason_code":$reason}"""
 
 private val STATUS = """{"result":"status","name":"测试手机","fingerprint":"ABCD-EFGH-IJKL-0009","joins":[],

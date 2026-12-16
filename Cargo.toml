@@ -22,6 +22,7 @@ ofl-nat = { path = "crates/ofl-nat" }
 ofl-net = { path = "crates/ofl-net" }
 ofl-node = { path = "crates/ofl-node" }
 ofl-proto = { path = "crates/ofl-proto" }
+ofl-service = { path = "crates/ofl-service" }
 ofl-transport = { path = "crates/ofl-transport" }
 
 anyhow = "1"
