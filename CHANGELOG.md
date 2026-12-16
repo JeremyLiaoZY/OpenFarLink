@@ -4,6 +4,32 @@
 
 ## 未发布
 
+**安全和稳定性**：
+
+- 伪造来源的大量握手不再使真实设备连不进来；未通过验证的连接断开后不再残留任务。
+- 陌生人不能再借验证身份之机写入大量网络记录，也不会在验证前得到本机的设备名和虚拟 IP。
+- 为陌生人协调和转发时，限制单个来源可用的速率、流量、通道和信箱空间。每月协调流量用完后，进入新周期会自动恢复服务，此前会一直拒绝。
+- 修改网络失败时完整撤销，不再留下一半的改动；自动续签失败后不再持续占用 CPU。
+- 已在网络中的设备再次使用邀请时，不再丢失尚未备份的恢复密钥；删除恢复密钥失败时会提示。
+- 同时修改设置或访问规则时，不再互相覆盖。
+- 子网路由添加失败后自动重试，虚拟网卡重建后重新添加。其他成员发布的公网网段不再添加路由。
+- 修正网络名、设备名自动加后缀后仍可能重复的问题。
+- 本机局域网使用 10.0.0.0/8 时，创建网络不再卡住。
+
+**Security and reliability**:
+
+- Floods of handshakes with forged sources no longer keep real devices out, and connections that fail verification no longer leave tasks behind.
+- Strangers can no longer write large numbers of network records while proving their identity, and no longer learn this device's name and virtual IP before doing so.
+- When helping strangers, the rate, traffic, channels and mailbox space available to a single source are limited. After the monthly coordination quota runs out, service now resumes in the next period; previously it stayed refused.
+- Failed network changes are undone completely instead of being half applied, and a failed automatic renewal no longer keeps the CPU busy.
+- Using an invite again on a device already in the network no longer loses a recovery key that has not been backed up. Failure to delete the recovery key is now reported.
+- Simultaneous changes to settings or access rules no longer overwrite each other.
+- Subnet routes are retried after a failure and added again after the virtual adapter is recreated. Public address ranges shared by other members are no longer routed.
+- Automatically numbered network and device names can no longer collide.
+- Creating a network no longer hangs when the local network uses 10.0.0.0/8.
+
+**其他 / Other**:
+
 - 设备列表和设备详情中，设备名和虚拟 IP 后面增加复制图标。
 - Copy icons next to device names and virtual IPs, in the device list and on the device page.
 

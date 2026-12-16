@@ -293,6 +293,43 @@ fn find<'a>(
     }
 }
 
+/// 按现有值的类型解析新值，返回修改后的设置。
+fn with_value(current: &ofl_node::Settings, key: &str, value: &str) -> anyhow::Result<ofl_node::Settings> {
+    use serde_json::{Value, json};
+    let mut settings = serde_json::to_value(current)?;
+    let name = key.replace('-', "_");
+    let slot = settings
+        .get_mut(&name)
+        .filter(|_| !matches!(&name[..], "assist_notified" | "nodes" | "shared_subnets"));
+    let Some(slot) = slot else { bail!("没有设置项“{key}”，可用 ofl settings 查看") };
+    *slot = match slot {
+        Value::Bool(_) => match value {
+            "on" | "true" | "yes" => json!(true),
+            "off" | "false" | "no" => json!(false),
+            _ => bail!("该项应为 on 或 off"),
+        },
+        Value::Number(_) => json!(value.parse::<u64>().context("该项应为非负整数")?),
+        Value::Array(_) => json!(value.split_whitespace().collect::<Vec<_>>()),
+        _ => json!(value),
+    };
+    let mut new: ofl_node::Settings =
+        serde_json::from_value(settings).with_context(|| format!("“{value}”不是有效的值"))?;
+    new.device_name = ofl_identity::state::clean_name(&new.device_name);
+    if new.device_name.is_empty() {
+        bail!("设备名不能为空");
+    }
+    Ok(new)
+}
+
+fn remove_rule(p: &mut ofl_identity::record::Policy, index: usize) -> anyhow::Result<()> {
+    let count = p.rules.len();
+    if !(1..=count).contains(&index) {
+        bail!("没有第 {index} 条规则，共 {count} 条");
+    }
+    p.rules.remove(index - 1);
+    Ok(())
+}
+
 impl Server {
     async fn handle(&self, stream: impl AsyncRead + AsyncWrite + Unpin, admin: bool) {
         let (rx, mut tx) = tokio::io::split(stream);
@@ -555,20 +592,17 @@ impl Server {
             Request::RuleAdd { network, from, to, protocol, ports } => {
                 let id = self.network(network.as_deref())?;
                 let rule = self.rule(&id, &api::RuleSpec { from, to, protocol, ports })?;
-                if self.view(&id)?.policy.rules.len() >= MAX_RULES {
-                    bail!("规则不能超过 {MAX_RULES} 条");
-                }
-                node.set_policy(&id, |p| p.rules.push(rule))?;
+                node.try_set_policy(&id, |p| {
+                    if p.rules.len() >= MAX_RULES {
+                        bail!("规则不能超过 {MAX_RULES} 条");
+                    }
+                    p.rules.push(rule);
+                    Ok(())
+                })?;
             }
             Request::RuleRemove { network, index } => {
                 let id = self.network(network.as_deref())?;
-                let count = self.view(&id)?.policy.rules.len();
-                if !(1..=count).contains(&index) {
-                    bail!("没有第 {index} 条规则，共 {count} 条");
-                }
-                node.set_policy(&id, |p| {
-                    p.rules.remove(index - 1);
-                })?;
+                node.try_set_policy(&id, |p| remove_rule(p, index))?;
             }
             Request::Share { network, subnets } => {
                 if !cfg!(target_os = "linux") {
@@ -612,10 +646,6 @@ impl Server {
             }
             Request::Access { network, base, default_deny, rules } => {
                 let id = self.network(network.as_deref())?;
-                let current = self.view(&id)?.policy.version;
-                if base.is_some_and(|b| b != current) {
-                    bail!("访问规则刚被其他管理员修改过，请查看最新的规则后重试");
-                }
                 let rules = rules
                     .map(|list| {
                         if list.len() > MAX_RULES {
@@ -624,11 +654,15 @@ impl Server {
                         list.iter().map(|r| self.rule(&id, r)).collect::<anyhow::Result<Vec<_>>>()
                     })
                     .transpose()?;
-                node.set_policy(&id, |p| {
+                node.try_set_policy(&id, |p| {
+                    if base.is_some_and(|b| b != p.version) {
+                        bail!("访问规则刚被其他管理员修改过，请查看最新的规则后重试");
+                    }
                     p.default_deny = default_deny.unwrap_or(p.default_deny);
                     if let Some(rules) = rules {
                         p.rules = rules;
                     }
+                    Ok(())
                 })?;
             }
             Request::Check { network, from, to, protocol, port } => {
@@ -708,32 +742,11 @@ impl Server {
         phrase.flatten().context("本机没有保存该网络的恢复短语，它只在创建网络的设备上、确认备份之前可以查看")
     }
 
-    /// 按现有值的类型解析新值。
     fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        use serde_json::{Value, json};
-        let mut settings = serde_json::to_value(self.node.settings())?;
-        let name = key.replace('-', "_");
-        let slot = settings
-            .get_mut(&name)
-            .filter(|_| !matches!(&name[..], "assist_notified" | "nodes" | "shared_subnets"));
-        let Some(slot) = slot else { bail!("没有设置项“{key}”，可用 ofl settings 查看") };
-        *slot = match slot {
-            Value::Bool(_) => match value {
-                "on" | "true" | "yes" => json!(true),
-                "off" | "false" | "no" => json!(false),
-                _ => bail!("该项应为 on 或 off"),
-            },
-            Value::Number(_) => json!(value.parse::<u64>().context("该项应为非负整数")?),
-            Value::Array(_) => json!(value.split_whitespace().collect::<Vec<_>>()),
-            _ => json!(value),
-        };
-        let mut new: ofl_node::Settings =
-            serde_json::from_value(settings).with_context(|| format!("“{value}”不是有效的值"))?;
-        new.device_name = ofl_identity::state::clean_name(&new.device_name);
-        if new.device_name.is_empty() {
-            bail!("设备名不能为空");
-        }
-        self.node.update_settings(|s| *s = new)
+        self.node.try_update_settings(|s| {
+            *s = with_value(s, key, value)?;
+            Ok(())
+        })
     }
 
     fn status(&self) -> api::Status {
@@ -965,6 +978,15 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 序号在执行时核对，规则已被他人删减也不会越界。
+    #[test]
+    fn stale_rule_index_is_an_error() {
+        let mut p = ofl_identity::record::Policy { rules: vec![Default::default(); 2], ..Default::default() };
+        remove_rule(&mut p, 2).unwrap();
+        assert!(remove_rule(&mut p, 2).is_err() && remove_rule(&mut p, 0).is_err());
+        assert_eq!(p.rules.len(), 1);
+    }
 
     #[test]
     fn finds_by_name_or_id() {

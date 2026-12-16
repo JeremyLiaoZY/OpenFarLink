@@ -175,6 +175,10 @@ impl Paths {
         match event {
             PathEvent::Established { id, .. } => {
                 self.live.lock().unwrap().insert(id);
+                let path = self.conn.upgrade().and_then(|c| c.path(id));
+                if let Some(Ok(addr)) = path.map(|p| p.remote_address()) {
+                    self.mux.confirm(addr);
+                }
             }
             PathEvent::Abandoned { id, reason, .. } => {
                 tracing::info!("路径 {id} 失效：{reason:?}");
