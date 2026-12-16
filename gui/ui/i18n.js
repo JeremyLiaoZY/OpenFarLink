@@ -389,6 +389,8 @@ const EN = {
   "未能配置设备名解析，只能用 IP 地址访问（{0}）": "Could not set up device name resolution, so use IP addresses ({0})",
   "创建虚拟网卡 {0} 失败，请确认以管理员身份运行：{1}": "Failed to create virtual adapter {0}; make sure the service runs as administrator: {1}",
   "其他成员发布的网段 {0} 与本机所在局域网重叠，无法访问": "Subnet {0} shared by another member overlaps this device's local network and cannot be reached",
+  "其他成员发布的网段 {0} 不是私有地址，未添加路由": "Subnet {0} shared by another member is not a private range, so no route was added",
+  "未能添加到网段 {0} 的路由，正在重试": "Could not add a route to subnet {0}, retrying",
   "未能为其他成员转发到本机网段：{0}": "Could not route other members to this device's local subnet: {0}",
   "正在使用电池": "on battery power",
   "当前网络按流量计费": "on a metered network",

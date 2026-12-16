@@ -1,4 +1,5 @@
 //! 虚拟网卡的平台适配。Windows 使用 Wintun，Linux 使用内核 TUN，macOS 使用 utun，都需要管理员权限。
+//! Android 的虚拟网卡由系统的 VPN 服务建立，这里只负责收发。
 
 pub mod dns;
 
@@ -19,6 +20,7 @@ impl VirtualNic {
     ///
     /// `guid` 固定时，Windows 会沿用之前的网络配置，而不是每次当作新网络。
     /// macOS 的网卡只能叫 `utunN`，忽略 `name`，由系统分配编号，实际名字用 [`Self::name`] 取得。
+    #[cfg(not(target_os = "android"))]
     pub fn create(
         name: &str,
         guid: [u8; 16],
@@ -46,6 +48,17 @@ impl VirtualNic {
         Ok(Self { dev: b.build_async()? })
     }
 
+    /// 使用系统已建立的虚拟网卡，结束后关闭 `fd`。须在 tokio 运行时中调用。
+    #[cfg(target_os = "android")]
+    pub fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<Self> {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: `fd` 的所有权随调用移交，失败时也由对方关闭。VPN 服务建立的网卡没有附加包头
+        #[allow(unsafe_code)]
+        let dev = unsafe { tun_rs::AsyncDevice::from_fd(fd.into_raw_fd())? };
+        Ok(Self { dev })
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn name(&self) -> io::Result<String> {
         self.dev.name()
     }

@@ -1932,6 +1932,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofl-android"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "fastrand",
+ "if-addrs",
+ "jni",
+ "ofl-api",
+ "ofl-identity",
+ "ofl-net",
+ "ofl-node",
+ "ofl-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ofl-api"
 version = "0.2.0"
 dependencies = [

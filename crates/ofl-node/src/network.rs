@@ -10,10 +10,10 @@ use std::{
 use anyhow::{Context, bail};
 use ofl_identity::{
     AdminContact, BoxPublic, BoxSecret, DiscoveryKey, InviteLink, Member, MemberKind, NodeRef, Preauthorized,
-    PublicKey, RecordSet, SecretKey, SignedRecord, Standing, Subnet, View,
+    PublicKey, RecordId, RecordSet, SecretKey, SignedRecord, Standing, Subnet, View,
     record::{
-        AdminGrant, AdminRevoke, Genesis, InviteClaim, InviteGrant, InviteRevoke, Kind, MemberRevoke, Policy,
-        Presence, RelayMode,
+        AdminGrant, AdminRevoke, Entry, Genesis, InviteClaim, InviteGrant, InviteRevoke, Kind, MemberRevoke,
+        Policy, Presence, RelayMode,
     },
     state::clean_name,
 };
@@ -68,7 +68,12 @@ pub struct MemberChange {
 
 /// 每台设备可发布的网段数量上限。
 const MAX_SUBNETS: usize = 16;
+/// 证明成员身份最多需要的记录数，正常为 2 到 4 条。
+const MAX_CREDENTIAL: usize = 8;
+/// 同一邀请已有这么多份申请后，不再接受陌生人的申请。
+const MAX_STRANGER_CLAIMS: usize = 8;
 
+#[derive(Clone)]
 pub struct Net {
     pub set: RecordSet,
     pub view: Arc<View>,
@@ -196,19 +201,24 @@ impl Networks {
     }
 
     /// 修改一个网络，随后重新推导状态并通知。
+    ///
+    /// 先改副本，成功后才替换。`f` 返回错误时状态不变，也不发出通知，
+    /// 否则会反复唤醒管理员的日常维护，失败时空转。
     fn modify<T>(
         &self,
         id: &PublicKey,
         f: impl FnOnce(&mut Net, &SecretKey) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut map = self.map.lock().unwrap();
-        let net = map.get_mut(id).context("本机没有加入该网络")?;
-        let result = f(net, &self.me);
+        let current = map.get_mut(id).context("本机没有加入该网络")?;
+        let mut net = current.clone();
+        let result = f(&mut net, &self.me)?;
         net.refresh(&self.me(), &self.secret, now_unix());
         net.dirty = true;
+        *current = net;
         drop(map);
         self.bump();
-        result
+        Ok(result)
     }
 
     /// 时间流逝会改变状态，例如证书过期。
@@ -253,6 +263,50 @@ impl Networks {
             self.bump();
         }
         added
+    }
+
+    /// 检查对方用来证明成员身份的记录。对方此时还是陌生人，因此只有证明了身份才保存这些记录。
+    ///
+    /// 例外是对方自己用有效邀请提出的申请：重复使用同一邀请时须让管理员看到。每个邀请的数量有限。
+    pub fn check_credential(
+        &self,
+        id: &PublicKey,
+        peer: &PublicKey,
+        records: &[SignedRecord],
+    ) -> Option<Checked> {
+        let mut map = self.map.lock().unwrap();
+        let net = map.get_mut(id)?;
+        let mut added = Vec::new();
+        // 在线信息会顶替旧的一份，加入后无法撤回，也不能证明身份
+        let presence = |r: &SignedRecord| r.verify(id).is_ok_and(|e| matches!(e.kind, Kind::Presence(_)));
+        if records.len() <= MAX_CREDENTIAL && !records.iter().any(presence) {
+            (added, _) = net.set.insert_all(records);
+        }
+        if added.is_empty() {
+            let removal_proof = net.view.removal_proof(&net.set, peer);
+            return Some(Checked { standing: net.view.standing(peer), added, removal_proof });
+        }
+        let now = now_unix();
+        let view = View::compute(&net.set, now);
+        let standing = view.standing(peer);
+        let removal_proof = view.removal_proof(&net.set, peer);
+        if standing != Standing::Member {
+            let (known, set) = (&net.view, &mut net.set);
+            added.retain(|r| {
+                let keep = may_claim(known, set, peer, &r.id(), now);
+                if !keep {
+                    set.retract(&r.id());
+                }
+                keep
+            });
+        }
+        if !added.is_empty() {
+            net.refresh(&self.me(), &self.secret, now);
+            net.dirty = true;
+            drop(map);
+            self.bump();
+        }
+        Some(Checked { standing, added, removal_proof })
     }
 
     /// 对方是成员的共同网络。本机证书过期或暂停时仍计入，以便联系管理员取得新证书。
@@ -324,10 +378,12 @@ impl Networks {
         keys: Vec<DiscoveryKey>,
     ) -> anyhow::Result<()> {
         let mut map = self.map.lock().unwrap();
-        // 已在网络中时保留已知的记录，其中可能有吊销
-        let mut set = map.get(&id).map_or_else(|| RecordSet::new(id), |n| n.set.clone());
-        set.insert_all(records);
-        let mut net = Net::new(set, keys, None);
+        // 已在网络中时保留原有的内容：已知的记录中可能有吊销，网络密钥可能还没有备份
+        let mut net = map.get(&id).cloned().unwrap_or_else(|| Net::new(RecordSet::new(id), Vec::new(), None));
+        net.set.insert_all(records);
+        if !keys.is_empty() {
+            net.extra_keys = keys;
+        }
         net.refresh(&self.me(), &self.secret, now_unix());
         match net.view.standing(&self.me()) {
             Standing::Member => {}
@@ -335,6 +391,7 @@ impl Networks {
             Standing::Expired => bail!("凭证已过期，请检查系统时间"),
             s => bail!("记录不能证明本机的成员身份（{s:?}）"),
         }
+        net.dirty = true;
         map.insert(id, net);
         drop(map);
         self.save();
@@ -348,10 +405,19 @@ impl Networks {
         self.store.as_ref().map_or(Ok(()), |s| s.remove_network(id))
     }
 
-    /// 用户确认已保存恢复短语后，删除网络密钥。
+    /// 用户确认已保存恢复短语后，删除网络密钥。文件未能删除时返回错误，密钥仍视为存在。
     pub fn forget_root(&self, id: &PublicKey) -> anyhow::Result<()> {
-        self.modify(id, |n, _| n.root.take().map(|_| ()).context("网络密钥已从本机删除"))?;
-        self.save();
+        let mut map = self.map.lock().unwrap();
+        let net = map.get_mut(id).context("本机没有加入该网络")?;
+        if net.root.is_none() {
+            bail!("网络密钥已从本机删除");
+        }
+        if let Some(store) = &self.store {
+            store.remove_root(id)?;
+        }
+        net.root = None;
+        drop(map);
+        self.bump();
         Ok(())
     }
 
@@ -549,8 +615,12 @@ impl Networks {
         })
     }
 
-    /// 移除成员并更换寻址密钥。
-    pub fn remove_member(&self, id: &PublicKey, device: &PublicKey) -> anyhow::Result<Issued> {
+    /// 移除成员并更换寻址密钥。移除本身优先：密钥未能更换时仍然生效，并一并返回原因。
+    pub fn remove_member(
+        &self,
+        id: &PublicKey,
+        device: &PublicKey,
+    ) -> anyhow::Result<(Issued, anyhow::Result<()>)> {
         self.modify(id, |n, me| {
             require_admin(n, me)?;
             if n.view.admins.contains(device) {
@@ -563,16 +633,25 @@ impl Networks {
             let revoke = MemberRevoke { device: device.as_bytes().to_vec(), created: now };
             let mut issued = vec![n.set.issue(me, Kind::MemberRevoke(revoke))?];
             n.refresh(&me.public(), &self.secret, now);
-            issued.push(n.set.issue(me, Kind::DiscoveryKeys(n.view.rotate_key(now)))?);
-            Ok(issued)
+            let rotated = n
+                .set
+                .issue(me, Kind::DiscoveryKeys(n.view.rotate_key(now)))
+                .map(|r| issued.push(r))
+                .context("已移除该设备，但未能更换寻址密钥");
+            Ok((issued, rotated))
         })
     }
 
-    pub fn set_policy(&self, id: &PublicKey, change: impl FnOnce(&mut Policy)) -> anyhow::Result<Issued> {
+    /// `change` 在持有锁时执行，需要核对当前策略的检查应放在其中。返回错误时策略不变。
+    pub fn set_policy(
+        &self,
+        id: &PublicKey,
+        change: impl FnOnce(&mut Policy) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Issued> {
         self.modify(id, |n, me| {
             require_admin(n, me)?;
             let mut policy = n.view.policy.clone();
-            change(&mut policy);
+            change(&mut policy)?;
             policy.version += 1;
             Ok(vec![n.set.issue(me, Kind::Policy(policy))?])
         })
@@ -603,13 +682,15 @@ impl Networks {
     ///
     /// 正常更换时（`compromised` 为假），先由本机重新签发对方签发过的内容，其他成员不受影响。
     /// 对方失窃时不能信任其签发的内容，相关成员会暂停，由用户逐一恢复。
+    ///
+    /// 撤销本身优先：之后的步骤失败时撤销仍然生效，并一并返回原因。
     pub fn revoke_admin(
         &self,
         id: &PublicKey,
         root: &SecretKey,
         device: &PublicKey,
         compromised: bool,
-    ) -> anyhow::Result<Issued> {
+    ) -> anyhow::Result<(Issued, anyhow::Result<()>)> {
         check_root(id, root)?;
         self.modify(id, |n, me| {
             if !n.view.admins.contains(device) {
@@ -639,15 +720,25 @@ impl Networks {
             let revoke = AdminRevoke { device: device.as_bytes().to_vec(), created: now, honored };
             issued.push(n.set.issue(root, Kind::AdminRevoke(revoke))?);
             n.refresh(&me.public(), &self.secret, now);
+            let mut renew = Vec::new();
             if i_am_admin && !n.view.has_key() {
-                issued.push(n.set.issue(me, Kind::DiscoveryKeys(n.view.rotate_key(now)))?);
+                renew.push(Kind::DiscoveryKeys(n.view.rotate_key(now)));
             }
             // 策略可能由对方签发而失效，其中的节点是成员互相联系所必需的
             if i_am_admin && n.view.policy != policy {
                 let version = policy.version + 1;
-                issued.push(n.set.issue(me, Kind::Policy(Policy { version, ..policy }))?);
+                renew.push(Kind::Policy(Policy { version, ..policy }));
             }
-            Ok(issued)
+            let mut renewed = Ok(());
+            for kind in renew {
+                match n.set.issue(me, kind) {
+                    Ok(r) => issued.push(r),
+                    Err(e) => {
+                        renewed = Err(e).context("已撤销该管理员，但未能重新签发寻址密钥或访问规则");
+                    }
+                }
+            }
+            Ok((issued, renewed))
         })
     }
 
@@ -685,18 +776,10 @@ impl Networks {
             }
             let issued = self.modify(&id, |n, me| {
                 let mut issued = Vec::new();
-                let count = n.view.due_certs(now).len();
-                for _ in 0..count {
-                    // 每次签发都会改变可用地址，因此逐个重新计算
-                    let Some(cert) = n.view.due_certs(now).into_iter().next() else { break };
-                    tracing::info!("签发证书：{}", clean_name(&cert.name));
-                    issued.push(n.set.issue(me, Kind::MemberCert(cert))?);
-                    n.refresh(&me.public(), &self.secret, now);
-                }
-                if n.view.has_key() {
-                    issued.extend(share_key(n, me)?);
-                } else {
-                    issued.push(n.set.issue(me, Kind::DiscoveryKeys(n.view.rotate_key(now)))?);
+                match self.upkeep_one(n, me, now, &mut issued) {
+                    // 已签发的各自有效，不因后面的失败而作废
+                    Err(e) if !issued.is_empty() => tracing::warn!("网络 {id:?} 的维护只完成了一部分：{e:#}"),
+                    result => result?,
                 }
                 Ok(issued)
             });
@@ -708,6 +791,44 @@ impl Networks {
         }
         out
     }
+
+    fn upkeep_one(&self, n: &mut Net, me: &SecretKey, now: u64, issued: &mut Issued) -> anyhow::Result<()> {
+        let count = n.view.due_certs(now).len();
+        for _ in 0..count {
+            // 每次签发都会改变可用地址，因此逐个重新计算
+            let Some(cert) = n.view.due_certs(now).into_iter().next() else { break };
+            let name = clean_name(&cert.name);
+            issued.push(n.set.issue(me, Kind::MemberCert(cert))?);
+            tracing::info!("签发证书：{name}");
+            n.refresh(&me.public(), &self.secret, now);
+        }
+        if n.view.has_key() {
+            issued.extend(share_key(n, me)?);
+        } else {
+            issued.push(n.set.issue(me, Kind::DiscoveryKeys(n.view.rotate_key(now)))?);
+        }
+        Ok(())
+    }
+}
+
+/// [`Networks::check_credential`] 的结果。
+pub struct Checked {
+    pub standing: Standing,
+    /// 保存下来、需要告知其他成员的记录。
+    pub added: Issued,
+    /// 对方已被移除时，说明原因的记录。
+    pub removal_proof: Vec<SignedRecord>,
+}
+
+/// 是否保存陌生人的这条记录：须是本人凭有效邀请提出的申请，且该邀请的申请不多。
+fn may_claim(known: &View, set: &RecordSet, peer: &PublicKey, id: &RecordId, now: u64) -> bool {
+    let Some(e) = set.get(id) else { return false };
+    let Kind::InviteClaim(c) = &e.kind else { return false };
+    let valid = known.invites.get(&e.signer).is_some_and(|i| now <= i.grant.expires + HOUR);
+    let same = |x: &&Entry| x.signer == e.signer && matches!(x.kind, Kind::InviteClaim(_));
+    c.device == peer.as_bytes()
+        && valid
+        && set.iter().map(|(_, x)| x).filter(same).count() <= MAX_STRANGER_CLAIMS
 }
 
 fn may_connect(n: &Net, me: &PublicKey) -> bool {
@@ -772,3 +893,6 @@ fn take_over(n: &mut Net, me: &SecretKey, device: &PublicKey, now: u64) -> anyho
     kinds.push(Kind::DiscoveryKeys(n.view.rotate_key(now)));
     kinds.into_iter().map(|k| Ok(n.set.issue(me, k)?)).collect()
 }
+
+#[cfg(test)]
+mod tests;

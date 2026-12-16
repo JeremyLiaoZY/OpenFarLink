@@ -394,7 +394,7 @@ impl Peer {
         links.borrow_and_update();
         let (id, inner2) = (self.id, inner.clone());
         inner.spawn(async move {
-            if let Err(e) = session::run(inner2, conn, id).await {
+            if let Err(e) = session::run(inner2, conn, id, None).await {
                 tracing::debug!("与设备 {id:?} 的会话结束：{e:#}");
             }
         });

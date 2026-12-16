@@ -28,7 +28,9 @@ use ofl_proto::{
     },
     probe::{self, Kind, Probe, ProbeKey, SessionId},
 };
-use ofl_transport::{MAX_RELAYED, ProbeIn, Route, Transport, recv_message, remote_route, send_message};
+use ofl_transport::{
+    MAX_RELAYED, ProbeIn, Route, Transport, recv_message, remote_route, send_message, source_ip,
+};
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 
@@ -108,6 +110,8 @@ struct Client {
     tokens: Vec<Token>,
     mailboxes: HashSet<Address>,
     requests: Bucket,
+    /// 与该设备之间的协调流量，只用于陌生人，使单台设备用不完总速率。
+    traffic: Bucket,
     announces: Bucket,
     knocks: Bucket,
     /// 愿意替本机回连其他设备。
@@ -126,6 +130,15 @@ const MAX_CHECKS: usize = 8;
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(25);
 /// 每次检查最多请几台设备回连。
 const CALLBACK_TRIES: usize = 3;
+/// 单台陌生设备同时使用的转发通道和票据数量上限。
+const MAX_STRANGER_RELAYS: usize = 32;
+/// 单台陌生设备最多使用总速率的几分之一，单个来源最多使用每月流量的几分之一。
+const CLIENT_SHARE: f64 = 8.0;
+const SOURCE_SHARE: u64 = 16;
+/// 单台设备的突发流量，须大于最长的消息。
+const CLIENT_BURST: f64 = 128_000.0;
+/// 来源数量达到此值时，清除用量很小的来源。
+const MAX_SOURCES: usize = 4096;
 /// 转发通道无数据这么久后关闭。
 const RELAY_IDLE: Duration = Duration::from_secs(300);
 
@@ -162,6 +175,8 @@ struct State {
     /// 陌生人转发的总速率。
     relay_traffic: Option<Bucket>,
     usage: Usage,
+    /// 本周期内各来源使用的协调流量，只保存在内存中。
+    spent: HashMap<Option<IpAddr>, u64>,
     /// 等待中的第三方回连：编号、回连者和结果。
     /// 结果为 `None` 表示对方不适合。
     callbacks: HashMap<u64, (ClientId, oneshot::Sender<Option<bool>>)>,
@@ -263,6 +278,7 @@ impl Assist {
             pending: HashMap::new(),
             channels: HashMap::new(),
             usage,
+            spent: HashMap::new(),
             callbacks: HashMap::new(),
             introduced: HashMap::new(),
         };
@@ -442,12 +458,19 @@ impl Assist {
             _ => return Err("wrong password"),
         };
         if trust == Trust::Stranger {
+            s.roll();
             let strangers = || s.clients.values().filter(|c| c.trust == Trust::Stranger);
             if strangers().count() >= s.config.max_strangers || s.usage.bytes >= s.config.stranger_monthly {
                 return Err("busy");
             }
-            if ip.is_some() && strangers().filter(|c| c.ip == ip).count() >= s.config.max_per_ip {
+            let source = ip.map(source_ip);
+            // 经转发连入的设备看不到来源，共用一份较宽的名额
+            let max = if ip.is_some() { s.config.max_per_ip } else { s.config.max_per_ip * 4 };
+            if strangers().filter(|c| c.ip.map(source_ip) == source).count() >= max {
                 return Err("too many connections");
+            }
+            if s.overspent(ip) {
+                return Err("busy");
             }
         }
         let id = loop {
@@ -464,6 +487,7 @@ impl Assist {
             tokens: Vec::new(),
             mailboxes: HashSet::new(),
             requests: Bucket::new(20.0, 100.0, now),
+            traffic: Bucket::new(s.config.stranger_rate / CLIENT_SHARE, CLIENT_BURST, now),
             announces: Bucket::new(1.0 / 60.0, 3.0, now),
             knocks: Bucket::new(1.0, 10.0, now),
             callback: register.callback,
@@ -491,12 +515,15 @@ impl Assist {
             return Ok(());
         }
         if client.trust == Trust::Stranger {
-            if !s.traffic.take(size as f64, now) {
+            let ip = client.ip;
+            if !s.charge(id, size, now) {
                 return Ok(());
             }
-            s.usage.add(size as u64, now_unix());
             if s.usage.bytes > s.config.stranger_monthly {
                 bail!("陌生人流量已达本月上限");
+            }
+            if s.overspent(ip) {
+                bail!("该来源的流量已达本月上限");
             }
         }
         match req {
@@ -526,7 +553,8 @@ impl Assist {
             request::Kind::RelayOpen(m) => s.open_relay(id, conn, array(&m.ticket, "ticket")?),
             request::Kind::MailPut(m) => {
                 let address: Address = array(&m.address, "address")?;
-                if s.mail.put(address, &m.data, now) {
+                let source = s.clients.get(&id).and_then(|c| c.ip).map(source_ip);
+                if s.mail.put(address, &m.data, source, now) {
                     let watching: Vec<_> = s
                         .clients
                         .iter()
@@ -551,7 +579,7 @@ impl Assist {
                 }
             }
             request::Kind::Announce(m) => {
-                if client.announces.take(1.0, now) {
+                if s.clients.get_mut(&id).is_some_and(|c| c.announces.take(1.0, now)) {
                     let allow_private = s.config.allow_private;
                     drop(guard);
                     tokio::spawn(self.clone().check(id, observed, m, allow_private));
@@ -608,8 +636,13 @@ impl Assist {
                 Some(v) => v == Some(self.node),
             };
             if accepted {
+                let mut s = self.state.lock().unwrap();
+                // 检查期间对方可能已断开，此时登记会一直留下
+                if !s.clients.contains_key(&id) {
+                    return;
+                }
                 if via.is_some() {
-                    self.state.lock().unwrap().introduced.insert(node, id);
+                    s.introduced.insert(node, id);
                 }
                 let mut d = self.directory.lock().unwrap();
                 // 来源记为节点自己：它已由本机亲自确认
@@ -788,14 +821,43 @@ impl State {
     fn notify(&mut self, id: ClientId, event: event::Kind) -> bool {
         let event = Event::from(event);
         let size = event.encoded_len();
-        let Some(c) = self.clients.get(&id) else { return false };
-        if c.trust == Trust::Stranger {
-            if !self.traffic.take(size as f64, Instant::now()) {
-                return false;
-            }
-            self.usage.add(size as u64, now_unix());
+        if !self.charge(id, size, Instant::now()) {
+            return false;
         }
-        c.events.try_send(event).is_ok()
+        self.clients.get(&id).is_some_and(|c| c.events.try_send(event).is_ok())
+    }
+
+    /// 计入与一台设备之间的协调流量，超出速率时返回 `false`。只限制陌生人。
+    fn charge(&mut self, id: ClientId, size: usize, now: Instant) -> bool {
+        self.roll();
+        let Some(c) = self.clients.get_mut(&id) else { return false };
+        if c.trust != Trust::Stranger {
+            return true;
+        }
+        // 先扣个人的额度，超出的部分不占用总速率
+        if !c.traffic.take(size as f64, now) || !self.traffic.take(size as f64, now) {
+            return false;
+        }
+        self.usage.add(size as u64, now_unix());
+        if self.spent.len() >= MAX_SOURCES {
+            let min = self.config.stranger_monthly / SOURCE_SHARE / 100;
+            self.spent.retain(|_, n| *n > min);
+        }
+        *self.spent.entry(c.ip.map(source_ip)).or_default() += size as u64;
+        true
+    }
+
+    /// 进入新的周期时清零用量。
+    fn roll(&mut self) {
+        if self.usage.roll(now_unix()) {
+            self.spent.clear();
+        }
+    }
+
+    /// 该来源本周期的流量是否已用完自己的份额。
+    fn overspent(&self, ip: Option<IpAddr>) -> bool {
+        let used = self.spent.get(&ip.map(source_ip)).copied().unwrap_or(0);
+        used > self.config.stranger_monthly / SOURCE_SHARE
     }
 
     /// 返回是否至少转交给了一台设备。
@@ -852,6 +914,19 @@ impl State {
         }
         let Some(client) = self.clients.get(&id) else { return };
         let (events, trust) = (client.events.clone(), client.trust);
+        if trust == Trust::Stranger {
+            let uses = |c: &&Channel| c.ends.iter().any(|e| e.stable_id() == conn.stable_id());
+            let channels = self.channels.values().filter(uses).count();
+            // 票据已由另一方出示时直接成为通道，不再占用票据名额
+            let tickets = match self.pending.contains_key(&ticket) {
+                true => 0,
+                false => self.pending.values().filter(|p| p.owner == id).count(),
+            };
+            if channels + tickets >= MAX_STRANGER_RELAYS {
+                self.notify(id, refuse);
+                return;
+            }
+        }
         match self.pending.remove(&ticket) {
             // 同一设备重复出示，继续等待另一方
             Some(p) if p.owner == id => {

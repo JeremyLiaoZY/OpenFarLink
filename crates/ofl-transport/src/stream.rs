@@ -20,6 +20,8 @@ const MAGIC: &[u8; 4] = b"OFLT";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 发送队列较短，满时丢弃，由 QUIC 处理（与 UDP 的行为一致）。
 const QUEUE: usize = 512;
+/// 这么久没有收到包就断开。QUIC 的保活间隔远短于此，正常的连接不会触发。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 一条在用的 TCP 通道。丢弃时断开连接并注销路由。
 pub struct StreamLink {
@@ -47,7 +49,7 @@ pub async fn connect_stream(mux: &Arc<Mux>, addr: SocketAddr) -> anyhow::Result<
     let mut tcp =
         tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await.context("TCP 连接超时")??;
     tcp.write_all(MAGIC).await?;
-    Ok(attach(mux, tcp, addr))
+    Ok(attach(mux, tcp, addr, IDLE_TIMEOUT))
 }
 
 /// 接受一条传入的 TCP 连接。对方须先发送标识。
@@ -61,10 +63,10 @@ pub async fn accept_stream(
     if &magic != MAGIC {
         bail!("不是 OpenFarLink 连接");
     }
-    Ok(attach(mux, tcp, from))
+    Ok(attach(mux, tcp, from, IDLE_TIMEOUT))
 }
 
-fn attach(mux: &Arc<Mux>, tcp: TcpStream, addr: SocketAddr) -> StreamLink {
+fn attach(mux: &Arc<Mux>, tcp: TcpStream, addr: SocketAddr, idle: Duration) -> StreamLink {
     let _ = tcp.set_nodelay(true);
     let (tx, mut rx) = mpsc::channel::<Bytes>(QUEUE);
     let route = mux.add_stream(addr, tx);
@@ -74,8 +76,11 @@ fn attach(mux: &Arc<Mux>, tcp: TcpStream, addr: SocketAddr) -> StreamLink {
         let reading = async {
             let mut buf = vec![0; u16::MAX as usize];
             loop {
-                let len = reader.read_u16().await? as usize;
-                reader.read_exact(&mut buf[..len]).await?;
+                let packet = async {
+                    let len = reader.read_u16().await? as usize;
+                    reader.read_exact(&mut buf[..len]).await
+                };
+                let len = tokio::time::timeout(idle, packet).await??;
                 inbound.inject(route, Bytes::copy_from_slice(&buf[..len]));
             }
         };
@@ -123,7 +128,7 @@ mod tests {
         let accepting = tokio::spawn(async move {
             let (s, from) = tcp.accept().await.unwrap();
             let link = accept_stream(&mux, s, from).await.unwrap();
-            let conn = listener.accept().await.unwrap().await.unwrap();
+            let conn = listener.accept().await.unwrap().complete().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             let data = recv.read_to_end(1 << 20).await.unwrap();
             send.write_all(&data).await.unwrap();
@@ -140,6 +145,17 @@ mod tests {
         send.finish().unwrap();
         assert_eq!(recv.read_to_end(1 << 20).await.unwrap(), data);
         accepting.await.unwrap();
+    }
+
+    /// 只连接而不发送内容的来源不能一直占用名额。
+    #[tokio::test]
+    async fn idle_link_is_closed() {
+        let (mux, _p) = Mux::bind(&["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(tcp.local_addr().unwrap()).await.unwrap();
+        let (s, from) = tcp.accept().await.unwrap();
+        let mut link = attach(&mux, s, from, Duration::from_millis(200));
+        tokio::time::timeout(Duration::from_secs(5), link.closed()).await.expect("应断开空闲的连接");
     }
 
     #[tokio::test]

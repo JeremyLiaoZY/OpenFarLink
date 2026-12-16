@@ -2,7 +2,11 @@
 //!
 //! 签名覆盖网络 ID 和内容的原始字节，转发时不重新编码。
 
-use std::{collections::BTreeMap, fmt, net::Ipv4Addr};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    net::Ipv4Addr,
+};
 
 use prost::Message;
 
@@ -558,12 +562,19 @@ impl RecordSet {
         }
     }
 
+    /// 撤回刚加入、尚未告知任何人的记录。已经公开的记录不能撤回，否则各设备的集合不一致。
+    pub fn retract(&mut self, id: &RecordId) {
+        if let Some(e) = self.records.remove(id) {
+            self.total -= e.raw.body.len();
+        }
+    }
+
     /// 签发者的最新记录，作为下一条记录的 `prev`。
     pub fn head(&self, signer: &PublicKey) -> Option<RecordId> {
         let mine = || {
             self.records.iter().filter(|(_, e)| e.signer == *signer && !matches!(e.kind, Kind::Presence(_)))
         };
-        let referenced: Vec<_> = mine().filter_map(|(_, e)| e.prev).collect();
+        let referenced: HashSet<_> = mine().filter_map(|(_, e)| e.prev).collect();
         mine().map(|(id, _)| *id).find(|id| !referenced.contains(id))
     }
 
