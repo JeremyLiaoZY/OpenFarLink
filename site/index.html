@@ -179,8 +179,8 @@
             <code lang="zh">ofl rule add --from @小王 --to nas --proto tcp --port 445</code><code lang="en">ofl rule add --from @alex --to nas --proto tcp --port 445</code>
           </li>
         </ul>
-        <p class="note" lang="zh">目前支持 Windows 和 Linux 电脑，还没有手机版。</p>
-        <p class="note" lang="en">Windows and Linux computers are supported today; there is no mobile app yet.</p>
+        <p class="note" lang="zh">支持 Windows、macOS、Linux 和 Android，还没有 iOS 版。</p>
+        <p class="note" lang="en">Runs on Windows, macOS, Linux and Android. There is no iOS app yet.</p>
       </div>
     </section>
 
@@ -347,13 +347,13 @@
             <h3 lang="zh">这些情况下，选别的项目更合适</h3>
             <h3 lang="en">When something else fits better</h3>
             <ul lang="zh">
-              <li><strong>现在就需要 macOS、iOS 或 Android。</strong>Tailscale、ZeroTier、NetBird 和 EasyTier 都有；OpenFarLink 目前只支持 Windows 和 Linux。</li>
+              <li><strong>现在就需要 iOS。</strong>Tailscale、ZeroTier、NetBird 和 EasyTier 都有；OpenFarLink 目前支持 Windows、macOS、Linux 和 Android。</li>
               <li><strong>需要成熟产品和企业功能</strong>，如商业支持、单点登录、审计日志：选 Tailscale 或 NetBird。</li>
               <li><strong>需要二层网络</strong>（以太网帧、非 IP 协议）：选 ZeroTier。</li>
               <li><strong>完全不想经过他人的节点</strong>，且已有自己的基础设施：Headscale 和 Nebula 更久经考验。</li>
             </ul>
             <ul lang="en">
-              <li><strong>You need macOS, iOS or Android today.</strong> Tailscale, ZeroTier, NetBird and EasyTier have them; OpenFarLink runs on Windows and Linux only for now.</li>
+              <li><strong>You need iOS today.</strong> Tailscale, ZeroTier, NetBird and EasyTier have it; OpenFarLink runs on Windows, macOS, Linux and Android for now.</li>
               <li><strong>You need a mature product with business features</strong> such as support, SSO or audit logs: choose Tailscale or NetBird.</li>
               <li><strong>You need layer 2</strong> (Ethernet frames, non-IP protocols): choose ZeroTier.</li>
               <li><strong>You never want anyone else's nodes involved</strong> and already run infrastructure: Headscale and Nebula are far more proven.</li>
@@ -461,7 +461,24 @@
             <p lang="zh">含桌面程序，以管理员身份运行安装。</p>
             <p lang="en">Includes the desktop app. Run as administrator.</p>
             <div class="actions">
-              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/OpenFarLink-0.2.0-windows-x86_64-setup.exe"><span lang="zh">下载安装程序</span><span lang="en">Download installer</span></a>
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/OpenFarLink-0.3.0-windows-x86_64-setup.exe"><span lang="zh">下载安装程序</span><span lang="en">Download installer</span></a>
+            </div>
+          </div>
+          <div>
+            <h3>macOS</h3>
+            <p lang="zh">含桌面程序，支持 Apple 芯片和 Intel 芯片。首次打开被拦截时，在“系统设置 → 隐私与安全性”中点“仍要打开”。</p>
+            <p lang="en">Includes the desktop app, for Apple silicon and Intel. If macOS blocks it the first time, choose "Open Anyway" in System Settings → Privacy &amp; Security.</p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/OpenFarLink-0.3.0-macos-universal.pkg"><span lang="zh">下载安装包 .pkg</span><span lang="en">Download .pkg</span></a>
+              <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/OpenFarLink-0.3.0-macos-universal.dmg"><span lang="zh">下载 .dmg</span><span lang="en">Download .dmg</span></a>
+            </div>
+          </div>
+          <div>
+            <h3>Android</h3>
+            <p lang="zh">需要 Android 10 以上、64 位 ARM 处理器。运行时会占用手机的 VPN，其他 VPN 应用会断开。</p>
+            <p lang="en">Android 10 or later on a 64-bit ARM phone. It uses the phone's VPN slot, so other VPN apps disconnect while it runs.</p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/OpenFarLink-0.3.0-android-arm64.apk"><span lang="zh">下载 APK</span><span lang="en">Download APK</span></a>
             </div>
           </div>
           <div>
@@ -469,20 +486,20 @@
             <p lang="zh">命令行版，需要 glibc 2.17 以上。</p>
             <p lang="en">Command line, glibc 2.17 or later.</p>
             <div class="actions">
-              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/openfarlink-0.2.0-linux-x86_64.tar.gz"><span lang="zh">下载 x86_64</span><span lang="en">Download x86_64</span></a>
-              <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.2.0/openfarlink-0.2.0-linux-aarch64.tar.gz"><span lang="zh">下载 ARM64</span><span lang="en">Download ARM64</span></a>
+              <a class="button primary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/openfarlink-0.3.0-linux-x86_64.tar.gz"><span lang="zh">下载 x86_64</span><span lang="en">Download x86_64</span></a>
+              <a class="button secondary" href="https://github.com/ksamwang/OpenFarLink/releases/download/v0.3.0/openfarlink-0.3.0-linux-aarch64.tar.gz"><span lang="zh">下载 ARM64</span><span lang="en">Download ARM64</span></a>
             </div>
           </div>
         </div>
-        <p class="note after" lang="zh">当前版本 v0.2.0。<a href="https://github.com/ksamwang/OpenFarLink/releases">全部版本、命令行压缩包和校验值</a>，或<a href="https://github.com/ksamwang/OpenFarLink#从源码构建">从源码构建</a>。</p>
-        <p class="note after" lang="en">Current version: v0.2.0. <a href="https://github.com/ksamwang/OpenFarLink/releases">All versions, the command-line zip and checksums</a>, or <a href="https://github.com/ksamwang/OpenFarLink/blob/main/README.en.md#building-from-source">build from source</a>.</p>
+        <p class="note after" lang="zh">当前版本 v0.3.0。<a href="https://github.com/ksamwang/OpenFarLink/releases">全部版本、命令行压缩包和校验值</a>，或<a href="https://github.com/ksamwang/OpenFarLink#从源码构建">从源码构建</a>。</p>
+        <p class="note after" lang="en">Current version: v0.3.0. <a href="https://github.com/ksamwang/OpenFarLink/releases">All versions, the command-line zip and checksums</a>, or <a href="https://github.com/ksamwang/OpenFarLink/blob/main/README.en.md#building-from-source">build from source</a>.</p>
         <ol class="steps">
           <li>
             <h3 lang="zh">安装</h3><h3 lang="en">Install</h3>
-            <p lang="zh">Windows 运行安装程序即可。Linux 解压后安装后台服务：</p>
-            <p lang="en">On Windows, run the installer. On Linux, unpack and install the service:</p>
-            <pre><code>tar xzf openfarlink-0.2.0-linux-x86_64.tar.gz
-cd openfarlink-0.2.0-linux-x86_64
+            <p lang="zh">Windows、macOS 和 Android 打开下载的安装包，按提示安装。Linux 解压后安装后台服务：</p>
+            <p lang="en">On Windows, macOS and Android, open the downloaded file and follow the prompts. On Linux, unpack and install the service:</p>
+            <pre><code>tar xzf openfarlink-0.3.0-linux-x86_64.tar.gz
+cd openfarlink-0.3.0-linux-x86_64
 sudo ./ofld install</code></pre>
           </li>
           <li>
@@ -493,8 +510,8 @@ sudo ./ofld install</code></pre>
           </li>
           <li>
             <h3 lang="zh">用短码添加设备</h3><h3 lang="en">Add a device with a code</h3>
-            <p lang="zh">在第一台设备上点“邀请设备”，选“用短码添加”，再到新设备上点“加入网络”，输入显示的 10 位数字。命令行是：</p>
-            <p lang="en">On the first device, click "Invite device", then "Add with a code". On the new device, click "Join network" and enter the 10 digits. On the command line:</p>
+            <p lang="zh">在第一台设备上点“邀请设备”，选“用短码添加”，再到新设备上点“加入网络”，输入显示的 10 位数字；手机也可以扫描邀请二维码。命令行是：</p>
+            <p lang="en">On the first device, click "Invite device", then "Add with a code". On the new device, click "Join network" and enter the 10 digits; a phone can also scan the invite QR code. On the command line:</p>
             <pre><code lang="zh">ofl invite --code     <span class="comment"># 在第一台设备上</span>
 ofl join &lt;短码&gt;       <span class="comment"># 在新设备上</span></code><code lang="en">ofl invite --code     <span class="comment"># on the first device</span>
 ofl join &lt;code&gt;       <span class="comment"># on the new device</span></code></pre>
