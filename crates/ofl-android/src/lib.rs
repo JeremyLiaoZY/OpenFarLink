@@ -5,6 +5,7 @@
 #[cfg(target_os = "android")]
 mod bridge;
 mod core;
+mod source;
 mod tun;
 
 pub use crate::core::{Core, Event, Listener};

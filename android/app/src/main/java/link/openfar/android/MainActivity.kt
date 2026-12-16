@@ -2,186 +2,145 @@ package link.openfar.android
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import java.io.File
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import link.openfar.android.ui.App
+import link.openfar.android.ui.Host
 import org.json.JSONObject
 
-/** 验证版界面，只用于确认核心能在手机上工作。 */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), Host {
+    companion object {
+        const val ACTION_TURN_ON = "link.openfar.android.TURN_ON"
+    }
+
+    /** 由链接或扫码得到的邀请，等待用户在加入页确认。 */
+    private val invite = MutableStateFlow<String?>(null)
+
     private val authorize = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK) OflVpnService.start(this)
     }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { connect() }
+    private val scanner = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents ?: return@registerForActivityResult
+        if (isInvite(text)) invite.value = text else toast(t("这不是 OpenFarLink 的邀请二维码"))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { Screen() } } }
+        Texts.load(this)
+        // 各页顶部均为深色
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT))
+        if (savedInstanceState == null) {
+            handle(intent)
+            // 升级或被系统结束后恢复上次的选择
+            if (OflVpnService.wanted(this) && !OflVpnService.running.value && VpnService.prepare(this) == null) {
+                OflVpnService.start(this)
+            }
+        }
+        setContent {
+            val running by OflVpnService.running.collectAsState()
+            val error by OflVpnService.error.collectAsState()
+            val lockdown by OflVpnService.lockdown.collectAsState()
+            val link by invite.collectAsState()
+            App(this, running, error, lockdown, link) { invite.value = null }
+        }
     }
 
-    private fun turnOn() {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+    }
+
+    private fun handle(intent: Intent) {
+        when (intent.action) {
+            // 其他应用也能发来此请求，因此只用于尚未授权时：授权须由用户确认
+            ACTION_TURN_ON -> if (VpnService.prepare(this) != null) turnOn()
+            Intent.ACTION_VIEW -> intent.dataString?.takeIf(::isInvite)?.let { invite.value = it }
+        }
+    }
+
+    override val version: String get() = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+
+    override fun turnOn() {
         if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS) else connect()
     }
+
+    override fun turnOff() = OflVpnService.stop(this)
 
     private fun connect() {
         val intent = VpnService.prepare(this)
         if (intent == null) OflVpnService.start(this) else authorize.launch(intent)
     }
 
-    private fun batteryExempt() =
+    override suspend fun request(cmd: String, vararg args: Pair<String, Any?>): JSONObject =
+        withContext(Dispatchers.IO) { Core.request(cmd, *args) }
+
+    override fun scan() = scanner.launch(
+        ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt(t("对准其他设备上显示的邀请二维码"))
+            .setBeepEnabled(false),
+    )
+
+    override fun copy(text: String) {
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("OpenFarLink", text))
+        // Android 13 起系统自己会提示
+        if (Build.VERSION.SDK_INT < 33) toast(t("已复制"))
+    }
+
+    override fun batteryExempt() =
         getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
 
     /** 受电池优化限制时，锁屏一段时间后系统会切断网络。 */
     @SuppressLint("BatteryLife")
-    private fun askBattery() {
-        val uri = Uri.parse("package:$packageName")
-        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, uri))
-    }
+    override fun askBattery() = open(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri()))
 
-    private fun shareLog() {
+    override fun openAppInfo() = open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
+
+    override fun openVpnSettings() = open(Intent(Settings.ACTION_VPN_SETTINGS))
+
+    override fun openWebsite() = open(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ksamwang/OpenFarLink")))
+
+    override fun shareLog() {
         val file = File(OflVpnService.stateDir(this), "ofl.log")
-        val text = if (file.exists()) file.readText().takeLast(100_000) else "没有日志"
+        // 经 Intent 传递的内容不能过大
+        val text = if (file.exists()) file.readText().takeLast(100_000) else return toast(t("还没有日志"))
         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-        startActivity(Intent.createChooser(send, "导出日志"))
+        open(Intent.createChooser(send, t("导出日志")))
     }
 
-    @Composable
-    private fun Screen() {
-        val running by OflVpnService.running.collectAsState()
-        val error by OflVpnService.error.collectAsState()
-        var status by remember { mutableStateOf<JSONObject?>(null) }
-        var exempt by remember { mutableStateOf(batteryExempt()) }
-        var input by remember { mutableStateOf("") }
-        var message by remember { mutableStateOf("") }
-        val scope = rememberCoroutineScope()
+    private fun packageUri() = Uri.parse("package:$packageName")
 
-        LaunchedEffect(running) {
-            while (true) {
-                exempt = batteryExempt()
-                status = if (running) {
-                    withContext(Dispatchers.IO) { Core.request("status") }.takeIf { it.optString("result") == "status" }
-                } else {
-                    null
-                }
-                delay(1000)
-            }
-        }
-
-        fun send(cmd: String, vararg args: Pair<String, Any?>) {
-            scope.launch {
-                val r = withContext(Dispatchers.IO) { Core.request(cmd, *args) }
-                message = when (r.optString("result")) {
-                    "error" -> r.optString("message")
-                    "joined" -> if (r.optBoolean("waiting")) "等待管理员批准，本机指纹 ${r.optString("fingerprint")}" else "已加入"
-                    else -> "已提交"
-                }
-                if (r.optString("result") != "error") input = ""
-            }
-        }
-
-        Column(
-            Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                Text("OpenFarLink 验证版", style = MaterialTheme.typography.titleLarge)
-                Switch(running, { on -> if (on) turnOn() else OflVpnService.stop(this@MainActivity) })
-            }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (!exempt) {
-                Text("要在锁屏后保持连接，需要允许后台运行。一加手机还要在“应用信息 → 耗电管理”中允许后台活动和自启动。")
-                Button(::askBattery) { Text("允许后台运行") }
-            }
-            if (running) {
-                OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), label = { Text("邀请链接或 10 位配对短码") })
-                Button(
-                    {
-                        val text = input.trim()
-                        if (text.startsWith("openfarlink:")) send("join", "link" to text) else send("pair-join", "code" to text)
-                    },
-                    enabled = input.isNotBlank(),
-                ) { Text("加入网络") }
-                if (message.isNotEmpty()) Text(message)
-            }
-            status?.let { s ->
-                SelectionContainer { Status(s) }
-                for (n in s.getJSONArray("networks").objects()) {
-                    TextButton({ send("leave", "network" to n.getString("id")) }) { Text("退出网络 ${n.getString("name")}") }
-                }
-            }
-            TextButton(::shareLog) { Text("导出日志（含 IP 地址）") }
+    private fun open(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            toast(t("系统没有提供这个页面"))
         }
     }
 
-    @Composable
-    private fun Status(s: JSONObject) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("本机 ${s.getString("name")}，指纹 ${s.getString("fingerprint")}")
-            s.getJSONArray("notices").let { for (i in 0 until it.length()) Text(it.getString(i)) }
-            for (j in s.getJSONArray("joins").objects()) {
-                Text("正在加入 ${j.getString("name")}：${j.text("error") ?: "等待批准"}")
-            }
-            s.optJSONObject("pairing")?.let { Text("配对：${it.getString("state")} ${it.getString("detail")}") }
-            for (n in s.getJSONArray("networks").objects()) {
-                HorizontalDivider()
-                Text("${n.getString("name")}（${n.getString("range")}，${n.getString("standing")}）", style = MaterialTheme.typography.titleMedium)
-                for (m in n.getJSONArray("members").objects()) {
-                    val path = when {
-                        m.getBoolean("me") -> "本机"
-                        else -> m.text("path") ?: "未连接 ${m.text("reason") ?: ""}"
-                    }
-                    val rtt = if (m.isNull("rtt_ms")) "" else "，%.0f 毫秒".format(m.getDouble("rtt_ms"))
-                    Text("${m.getString("name")}\n${m.text("ipv4") ?: ""}  ${m.getString("ipv6")}\n$path$rtt")
-                }
-            }
-        }
-    }
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 }
-
-private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
-
-private fun JSONObject.text(key: String): String? = if (isNull(key)) null else getString(key)

@@ -34,6 +34,17 @@ class OflVpnService : VpnService() {
         val running = MutableStateFlow(false)
         val error = MutableStateFlow<String?>(null)
 
+        /** 系统开启了“屏蔽未使用 VPN 的连接”，其他应用会无法上网。 */
+        val lockdown = MutableStateFlow(false)
+
+        private fun preferences(context: Context) = context.getSharedPreferences("app", MODE_PRIVATE)
+
+        /** 用户上次的选择，用于升级等原因停止后恢复。 */
+        fun wanted(context: Context) = preferences(context).getBoolean("wanted", false)
+
+        private fun setWanted(context: Context, on: Boolean) =
+            preferences(context).edit().putBoolean("wanted", on).apply()
+
         fun start(context: Context) {
             context.startForegroundService(Intent(context, OflVpnService::class.java))
         }
@@ -51,12 +62,20 @@ class OflVpnService : VpnService() {
 
     private var tunTask: ScheduledFuture<*>? = null
     private var networkTask: ScheduledFuture<*>? = null
+    private var statusTask: ScheduledFuture<*>? = null
     private var tunConfig = ""
+    @Volatile private var connected = 0
     @Volatile private var active = false
     private val release = mutableListOf<() -> Unit>()
 
+    override fun onCreate() {
+        super.onCreate()
+        Texts.load(this)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            setWanted(this, false)
             shutDown()
             return START_NOT_STICKY
         }
@@ -64,13 +83,14 @@ class OflVpnService : VpnService() {
         showNotification()
         if (!active) {
             if (prepare(this) != null) {
-                error.value = "没有 VPN 权限，请重新打开开关"
+                error.value = t("没有 VPN 权限，请重新打开开关")
                 stopSelf()
                 return START_NOT_STICKY
             }
             active = true
             error.value = null
             running.value = true
+            setWanted(this, true)
             hold()
             worker.execute(::startCore)
         }
@@ -79,8 +99,18 @@ class OflVpnService : VpnService() {
 
     /** 用户开启了其他 VPN，或撤销了授权。不自动抢回。 */
     override fun onRevoke() {
-        error.value = "已被其他 VPN 取代，或 VPN 权限已撤销"
+        val reason = t("已被其他 VPN 取代，或 VPN 权限已撤销")
+        error.value = reason
+        setWanted(this, false)
         shutDown()
+        val notification = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_status)
+            .setContentTitle(t("OpenFarLink 已断开"))
+            .setContentText(reason)
+            .setContentIntent(openApp())
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(2, notification)
     }
 
     override fun onDestroy() {
@@ -93,6 +123,8 @@ class OflVpnService : VpnService() {
         if (active) {
             active = false
             running.value = false
+            lockdown.value = false
+            statusTask?.cancel(false)
             release.forEach { it() }
             release.clear()
             worker.execute(Core::stop)
@@ -102,14 +134,18 @@ class OflVpnService : VpnService() {
     }
 
     private fun startCore() {
+        // 关闭后很快又打开时，系统可能沿用同一个服务
+        tunConfig = ""
+        connected = 0
         val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
         val failure = Core.start(stateDir(this).path, name) { scheduleTun() }
         if (failure != null) {
-            error.value = failure
+            error.value = Texts.backend(failure)
             mainExecutor.execute(::shutDown)
             return
         }
         applyTun()
+        statusTask = worker.scheduleWithFixedDelay(::updateNotification, 2, 5, TimeUnit.SECONDS)
     }
 
     /** 合并短时间内的多次变化，避免频繁重建虚拟网卡。 */
@@ -153,12 +189,12 @@ class OflVpnService : VpnService() {
             builder.addRoute(route.getString("ip"), route.getInt("prefix"))
         }
         return try {
-            val tun = builder.establish() ?: return "没有 VPN 权限，请重新打开开关"
+            val tun = builder.establish() ?: return t("没有 VPN 权限，请重新打开开关")
             // Rust 换用新网卡后关闭旧的
             Core.setTun(tun.detachFd())
         } catch (e: Exception) {
             Log.e(TAG, "建立虚拟网卡失败", e)
-            "建立虚拟网卡失败：${e.message}"
+            t("建立虚拟网卡失败：{0}", e.message)
         }
     }
 
@@ -203,27 +239,47 @@ class OflVpnService : VpnService() {
         PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
 
     private fun showNotification() {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "运行状态", NotificationManager.IMPORTANCE_LOW),
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, t("运行状态"), NotificationManager.IMPORTANCE_LOW),
         )
+        val notification = notification()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(1, notification)
+        }
+    }
+
+    /** 在通知中显示已连接的设备数，只在变化时更新。 */
+    private fun updateNotification() {
+        if (!active) return
+        lockdown.value = isLockdownEnabled
+        val reply = Core.request("status")
+        if (reply.optString("result") != "status") return
+        val count = parseStatus(reply).connected
+        if (count == connected) return
+        connected = count
+        // 停止后不能再显示
+        mainExecutor.execute {
+            if (active) getSystemService(NotificationManager::class.java).notify(1, notification())
+        }
+    }
+
+    private fun notification(): Notification {
         val stop = PendingIntent.getService(
             this,
             1,
             Intent(this, OflVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = Notification.Builder(this, CHANNEL)
+        return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_status)
-            .setContentTitle("OpenFarLink 正在运行")
+            .setContentTitle(t("OpenFarLink 正在运行"))
+            .setContentText(if (connected == 0) t("没有已连接的设备") else t("已连接 {0} 台设备", connected))
             .setContentIntent(openApp())
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "断开", stop).build())
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, t("断开"), stop).build())
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-        } else {
-            startForeground(1, notification)
-        }
     }
 }

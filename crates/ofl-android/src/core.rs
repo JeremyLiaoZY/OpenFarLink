@@ -1,18 +1,15 @@
 //! 节点的启动、停止和请求处理。
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 use ofl_api::{self as api, Request, Response};
-use ofl_identity::Standing;
+use ofl_identity::{MemberKind, Standing, View};
 use ofl_net::VirtualNic;
 use ofl_node::{Config, Incoming, JoinState, Node, PeerStatus, Settings, Store, pair::PairState};
 use ofl_transport::Route;
@@ -21,7 +18,7 @@ use tokio::{
     sync::{Notify, mpsc, watch},
 };
 
-use crate::tun::Plan;
+use crate::{source::Flows, tun::Plan};
 
 /// 通知 Kotlin 重新读取，不带内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +37,8 @@ struct Shared {
     plan: RwLock<Plan>,
     nic: watch::Sender<Option<Arc<VirtualNic>>>,
     recheck: Notify,
-    /// 出现过源地址不属于目标网络的包（设计 3.3 待验证的问题）。
-    wrong_source: AtomicBool,
+    /// 更正过源地址的连接（设计 3.3）。
+    flows: Mutex<Flows>,
     listener: Listener,
 }
 
@@ -98,7 +95,7 @@ impl Core {
             plan,
             nic: watch::Sender::new(None),
             recheck: Notify::new(),
-            wrong_source: AtomicBool::new(false),
+            flows: Mutex::default(),
             listener,
         });
         runtime.spawn(maintain(shared.clone()));
@@ -148,6 +145,17 @@ impl Core {
             Request::PairJoin { code } => node.pair_join(&code)?,
             Request::PairCancel => node.cancel_pairing()?,
             Request::Leave { network } => node.leave(&parse_id(&network)?)?,
+            Request::Settings => {
+                let s = node.settings();
+                return Ok(Response::Settings {
+                    settings: serde_json::json!({
+                        "device_name": s.device_name,
+                        "use_public_nodes": s.use_public_nodes,
+                        "relay_mode": s.relay_mode,
+                    }),
+                });
+            }
+            Request::Set { key, value } => node.try_update_settings(|s| change(s, &key, &value))?,
             _ => bail!("手机端不支持该操作"),
         }
         Ok(Response::Done)
@@ -158,13 +166,6 @@ impl Core {
         let me = node.id();
         let peers = node.status();
         let networks = node.networks().each(|id, n| {
-            let standing = match n.view.standing(&me) {
-                Standing::Member => "member",
-                Standing::Revoked => "revoked",
-                Standing::Expired => "expired",
-                Standing::Suspended => "suspended",
-                _ => "none",
-            };
             let genesis = n.view.genesis.as_ref();
             api::Network {
                 id: id.to_string(),
@@ -172,20 +173,17 @@ impl Core {
                 range: genesis
                     .map(|g| format!("{}/{}", Ipv4Addr::from(g.ipv4), g.prefix))
                     .unwrap_or_default(),
-                standing: standing.into(),
+                standing: standing_name(n.view.standing(&me)).into(),
                 members: n
                     .view
                     .members
                     .values()
-                    .map(|m| member(m, &me, peers.iter().find(|p| p.id == m.device)))
+                    .map(|m| member(&n.view, m, &me, peers.iter().find(|p| p.id == m.device)))
                     .collect(),
                 ..Default::default()
             }
         });
-        let mut notices = self.shared.plan.read().unwrap().notices.clone();
-        if self.shared.wrong_source.load(Ordering::Relaxed) {
-            notices.push("系统为部分流量选错了 IPv4 源地址，同时加入多个网络时请改用 IPv6 地址".into());
-        }
+        let notices = self.shared.plan.read().unwrap().notices.clone();
         api::Status {
             version: env!("CARGO_PKG_VERSION").into(),
             device: me.to_string(),
@@ -236,7 +234,55 @@ fn parse_id(id: &str) -> anyhow::Result<ofl_identity::PublicKey> {
     id.parse().ok().context("网络 ID 无效")
 }
 
-fn member(m: &ofl_identity::Member, me: &ofl_identity::PublicKey, peer: Option<&PeerStatus>) -> api::Member {
+/// 只允许修改手机端用得到的设置。
+fn change(settings: &mut Settings, key: &str, value: &str) -> anyhow::Result<()> {
+    match key {
+        "device-name" => {
+            let name = ofl_identity::state::clean_name(value);
+            if name.is_empty() {
+                bail!("设备名不能为空");
+            }
+            settings.device_name = name;
+        }
+        "use-public-nodes" => settings.use_public_nodes = value == "on",
+        "relay-mode" => {
+            settings.relay_mode =
+                serde_json::from_value(value.into()).with_context(|| format!("“{value}”不是有效的值"))?;
+        }
+        _ => bail!("手机端不支持该操作"),
+    }
+    Ok(())
+}
+
+fn standing_name(s: Standing) -> &'static str {
+    match s {
+        Standing::Member => "member",
+        Standing::Revoked => "revoked",
+        Standing::Expired => "expired",
+        Standing::Suspended => "suspended",
+        _ => "none",
+    }
+}
+
+fn route_info(view: &View, route: Route) -> api::RouteInfo {
+    let (kind, detail) = match route {
+        Route::Direct { addr, .. } => ("direct", addr.to_string()),
+        Route::Tcp { addr, .. } => ("tcp", addr.to_string()),
+        Route::Relay { via, member: true, .. } => {
+            let name = view.members.get(&via).map(|m| m.name.clone()).filter(|n| !n.is_empty());
+            ("member", name.unwrap_or_else(|| via.to_string()[..8].into()))
+        }
+        Route::Relay { via, member: false, .. } => ("node", via.to_string()[..8].into()),
+    };
+    api::RouteInfo { kind: kind.into(), detail }
+}
+
+fn member(
+    view: &View,
+    m: &ofl_identity::Member,
+    me: &ofl_identity::PublicKey,
+    peer: Option<&PeerStatus>,
+) -> api::Member {
     let path = peer.and_then(|p| p.active);
     let rtt = peer.and_then(|p| p.paths.iter().find(|x| Some(x.0) == p.active)).map(|x| x.1);
     api::Member {
@@ -247,7 +293,9 @@ fn member(m: &ofl_identity::Member, me: &ofl_identity::PublicKey, peer: Option<&
         ipv6: m.ipv6.to_string(),
         subnets: m.active_subnets.iter().map(ToString::to_string).collect(),
         me: m.device == *me,
-        standing: "member".into(),
+        owner: m.owner.clone(),
+        admin: m.admin,
+        standing: if m.kind == MemberKind::Provisional { "provisional" } else { "member" }.into(),
         expires: m.expires,
         path: path.map(|r| match r {
             Route::Direct { addr, .. } => format!("直连 {addr}"),
@@ -256,6 +304,7 @@ fn member(m: &ofl_identity::Member, me: &ofl_identity::PublicKey, peer: Option<&
         rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
         reason: peer.and_then(|p| p.reason).map(|r| r.to_string()),
         reason_code: peer.and_then(|p| p.reason).map(|r| r.code().into()),
+        route: path.map(|r| route_info(view, r)),
         ..Default::default()
     }
 }
@@ -301,7 +350,7 @@ async fn outbound(shared: Arc<Shared>) {
             _ = nics.changed() => continue,
         };
         match read {
-            Ok(len) => send(&shared, &buf[..len]),
+            Ok(len) => send(&shared, &mut buf[..len]),
             Err(e) => {
                 tracing::warn!("读取虚拟网卡失败：{e}");
                 drop(nic);
@@ -314,15 +363,17 @@ async fn outbound(shared: Arc<Shared>) {
     }
 }
 
-fn send(shared: &Shared, packet: &[u8]) {
+fn send(shared: &Shared, packet: &mut [u8]) {
     let Some((from, to)) = ofl_net::addresses(packet) else { return };
     let (network, home) = {
         let plan = shared.plan.read().unwrap();
         let Some(network) = plan.network_of(to) else { return };
-        (network, plan.is_home(from, &network))
+        let wrong = matches!(from, IpAddr::V4(_)) && !plan.is_home(from, &network);
+        (network, wrong.then(|| plan.home_v4(&network)).flatten())
     };
-    if !home && !shared.wrong_source.swap(true, Ordering::Relaxed) {
-        tracing::warn!("发往 {to} 的包使用了其他网络的源地址 {from}，对方会丢弃");
+    // IPv6 由系统按最长前缀选择，不会选错
+    if let Some(home) = home {
+        shared.flows.lock().unwrap().outbound(packet, home, Instant::now());
     }
     // 未连接时丢弃，由上层协议重发
     let _ = shared.node.send(&network, packet);
@@ -332,14 +383,22 @@ async fn inbound(shared: Arc<Shared>, mut incoming: mpsc::Receiver<Incoming>) {
     while let Some(p) = incoming.recv().await {
         let nic = shared.nic.borrow().clone();
         if let Some(nic) = nic {
-            let _ = nic.send(&p.packet).await;
+            let restored = {
+                let mut flows = shared.flows.lock().unwrap();
+                (!flows.is_empty()).then(|| {
+                    let mut packet = p.packet.to_vec();
+                    flows.inbound(&mut packet, Instant::now());
+                    packet
+                })
+            };
+            let _ = nic.send(restored.as_deref().unwrap_or(&p.packet)).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ofl_node::InviteOptions;
 
@@ -388,6 +447,15 @@ mod tests {
             phone.request(Request::Create { name: "x".into(), range: None }),
             Response::Error { .. }
         ));
+        let set =
+            |key: &str, value: &str| phone.request(Request::Set { key: key.into(), value: value.into() });
+        assert_eq!(set("device-name", "  手机 "), Response::Done);
+        assert_eq!(set("relay-mode", "members"), Response::Done);
+        for (key, value) in [("device-name", " "), ("relay-mode", "x"), ("assist-strangers", "on")] {
+            assert!(matches!(set(key, value), Response::Error { .. }), "{key}");
+        }
+        let Response::Settings { settings } = phone.request(Request::Settings) else { panic!() };
+        assert_eq!((&settings["device_name"], &settings["relay_mode"]), (&"手机".into(), &"members".into()));
         let joined = phone.request(Request::Join { link });
         assert!(matches!(joined, Response::Joined { waiting: false, .. }), "{joined:?}");
         let end = std::time::Instant::now() + Duration::from_secs(10);

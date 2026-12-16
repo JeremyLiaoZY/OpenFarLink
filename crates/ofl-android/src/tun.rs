@@ -152,6 +152,14 @@ impl Plan {
         Some(self.owners[i])
     }
 
+    /// 本机在该网络中的 IPv4 地址。
+    pub fn home_v4(&self, network: &PublicKey) -> Option<Ipv4Addr> {
+        self.addresses.iter().zip(&self.homes).find_map(|(ip, id)| match ip {
+            IpAddr::V4(ip) if id == network => Some(*ip),
+            _ => None,
+        })
+    }
+
     /// 源地址是否为本机在该网络中的地址。不是时，对方会当作伪造的包丢弃。
     pub fn is_home(&self, from: IpAddr, network: &PublicKey) -> bool {
         self.addresses.iter().zip(&self.homes).any(|(ip, id)| *ip == from && id == network)
