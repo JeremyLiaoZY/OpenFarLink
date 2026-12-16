@@ -41,7 +41,7 @@ cargo tauri build
 - `.pkg`：一键安装。安装到“应用程序”，安装过程中注册后台服务，完成后打开界面。
 - `.dmg`：把程序拖进“应用程序”。首次打开时弹出管理员授权，安装后台服务；以后换成新版本时，界面发现服务版本不同也会再次请求授权升级。
 
-两者都会把 `ofld` 和 `ofl` 复制到 `/usr/local/bin`，把当前用户加入 `openfarlink` 组，并添加登录启动项，登录后界面在菜单栏中运行。安装步骤写在 `macos/install.sh` 中。先构建通用版的后两者，再打包：
+两者都会把 `ofld` 和 `ofl` 复制到只有 root 可写的 `/Library/PrivilegedHelperTools/OpenFarLink`，在 `/usr/local/bin` 中建立指向它们的链接，把当前用户加入 `openfarlink` 组，并添加登录启动项，登录后界面在菜单栏中运行。安装步骤写在 `macos/install.sh` 中。先构建通用版的后两者，再打包：
 
 ```text
 rustup target add aarch64-apple-darwin x86_64-apple-darwin

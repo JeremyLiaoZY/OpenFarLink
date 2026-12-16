@@ -152,4 +152,4 @@ ofl approve <指纹>
 
 ### 6. 卸载
 
-`ofld uninstall` 停止并删除服务，保留密钥和网络数据。再次 `install` 后继续使用原来的身份。macOS 上用安装包安装的，运行 `sudo /Applications/OpenFarLink.app/Contents/Resources/uninstall.sh`，它还会删除 `/usr/local/bin` 中的程序和登录启动项。
+`ofld uninstall` 停止并删除服务，保留密钥和网络数据。再次 `install` 后继续使用原来的身份。macOS 上用安装包安装的，运行 `sudo /Applications/OpenFarLink.app/Contents/Resources/uninstall.sh`，它还会删除登录启动项。

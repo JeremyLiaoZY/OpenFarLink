@@ -7,10 +7,18 @@ if [ "$(id -u)" -ne 0 ]; then
 	echo "请使用 sudo 运行 / Run with sudo" >&2
 	exit 1
 fi
-if [ -x /usr/local/bin/ofld ]; then
-	/usr/local/bin/ofld uninstall || true
+helper=/Library/PrivilegedHelperTools/OpenFarLink
+if [ -x "$helper/ofld" ]; then
+	"$helper/ofld" uninstall || true
 fi
-rm -f /usr/local/bin/ofld /usr/local/bin/ofl /Library/LaunchAgents/org.openfarlink.gui.plist
+# 服务未安装时 ofld uninstall 不会清理以下内容。链接只删指向本程序的
+for name in ofld ofl; do
+	case $(readlink "/usr/local/bin/$name") in
+	"$helper"/*) rm -f "/usr/local/bin/$name" ;;
+	esac
+done
+rm -rf "$helper"
+rm -f /Library/LaunchAgents/org.openfarlink.gui.plist
 # 管理接口所在目录属于已删除的用户组
 rm -rf /var/run/openfarlink
 echo "已卸载。可以把 OpenFarLink.app 移到废纸篓 / Uninstalled. You can now move OpenFarLink.app to the Trash."

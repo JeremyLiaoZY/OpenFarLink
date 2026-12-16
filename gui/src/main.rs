@@ -139,8 +139,9 @@ fn elevated(args: &[&str], window: bool) -> Result<(), String> {
 /// 参数已检查只含字母、数字和连字符。修改本机设置在 macOS 上不需要管理员，不经过这里。
 #[cfg(target_os = "macos")]
 fn elevated(args: &[&str], _: bool) -> Result<(), String> {
-    // 使用 ofld install 安装到 /usr/local/bin 的副本，普通用户无法改写
-    const CLI: &str = "/usr/local/bin/ofl";
+    // 使用 ofld install 安装的副本，所在目录只有 root 可写。/usr/local/bin 中只是链接，
+    // 其所在目录可能归普通用户所有，不能用于 sudo
+    const CLI: &str = "/Library/PrivilegedHelperTools/OpenFarLink/ofl";
     if !std::path::Path::new(CLI).exists() {
         return Err(tr(
             "找不到 ofl，请重新打开 OpenFarLink 以安装后台服务",
